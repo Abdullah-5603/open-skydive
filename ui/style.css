@@ -930,6 +930,16 @@ input[type='checkbox'] {
   color: var(--muted);
   line-height: 1.6;
 }
+#liveKeyStatus {
+  font-size: 12px;
+  font-weight: 500;
+}
+#liveKeyStatus[data-ready='yes'] {
+  color: #116340;
+}
+#liveKeyStatus[data-ready='no'] {
+  color: #b4362d;
+}
 #localAxBox,
 #axBox {
   border-bottom: 1px solid #e9edf3;
