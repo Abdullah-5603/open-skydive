@@ -768,6 +768,7 @@ export class Session {
     this.approval = null
     this.controller?.abort()
     this.controller = null
+    if (this.task?.walkthrough) this.host.walkthrough?.cancel?.(reason)
     this.host.cancel?.()
   }
 
@@ -799,7 +800,20 @@ export class Session {
 
   takeOver(reason = '已由你接管') {
     if (!this.controller || !this.task) return
+    const isWalkthrough = Boolean(this.task.walkthrough)
+    const prevWalkthrough = this.state.walkthrough
     this.interrupt('takeover')
+    if (isWalkthrough) {
+      this.update('paused', reason === '已由你接管' ? '引导教学已暂停，准备好后可继续' : reason, {
+        walkthrough: {
+          ...(prevWalkthrough ?? {}),
+          active: true,
+          status: 'paused',
+          paused: true,
+        },
+      })
+      return
+    }
     this.update('paused', reason)
   }
 
@@ -853,6 +867,10 @@ export class Session {
         this.task.stepLimit = Math.min(this.maxSteps, this.task.stepLimit + this.stepsPerCheckpoint)
       }
       this.task.checkpoint = null
+    }
+    if (this.task.walkthrough) {
+      this.task.resumed = true
+      return this.advance()
     }
     if (!this.task.local) this.task.pending = []
     return this.advance()
@@ -988,8 +1006,16 @@ export class Session {
       return this.stop()
     if (!live && /^(继续|resume)[。.!！]?$/i.test(text) && this.state.phase === 'paused') return this.resume()
     const prev = this.task
-    const correction =
+    if (!live && prev?.walkthrough && this.host.walkthrough?.isPause?.(text)) {
+      return this.takeOver('引导教学已暂停，准备好后可继续')
+    }
+    const guide = !live && this.config.guide ? this.host.walkthrough : null
+    const guideRevision = guide && prev?.walkthrough
+      ? (guide.parseRevision?.(text) ?? (route === 'revise' ? text : null))
+      : null
+    const correction = guideRevision ?? (
       !live && this.config.reviseGoal ? (goalCorrection(text) ?? (route === 'revise' ? text : undefined)) : undefined
+    )
     // A background lookup replaces a running foreground task, even on a spoken revision.
     const bgGoal = correction ?? text
     const bgRequest = !live && parseBackgroundSearchRequest(bgGoal, {
@@ -1012,6 +1038,10 @@ export class Session {
       flow?.cancel()
       return this.#startBackgroundSearch(bgRequest, bgGoal, { voice })
     }
+    // An explicit background query can itself contain "how to". Never capture
+    // a foreground frame for it, even when a guide is already running.
+    const walkthrough = Boolean(guideRevision || guide?.shouldStart?.(text, this.config))
+    if (walkthrough) flow?.cancel()
     // Direct URL commands are accepted only here, from a complete user request.
     // Model actions and MCP actions cannot dispatch browser launches.
     const navigation =
@@ -1030,7 +1060,8 @@ export class Session {
       revisions,
       revisionTarget: revisions ? prev.revisionTarget : undefined,
       voice: Boolean(voice || live),
-      flow: revisions || navigation || live ? undefined : flow,
+      flow: revisions || navigation || live || walkthrough ? undefined : flow,
+      ...(walkthrough && { walkthrough: true, completedSteps: [] }),
       ...(live && { live, liveSource: live.provider || 'gemini-live' }),
       history: [],
       pending: [],
@@ -1038,7 +1069,7 @@ export class Session {
       roundLimit: this.roundsPerCheckpoint,
       stepLimit: this.stepsPerCheckpoint,
       checkpoint: null,
-      local: !live && (this.config.mode === 'local' || !!navigation),
+      local: !live && !walkthrough && (this.config.mode === 'local' || !!navigation),
       ...(navigation && { navigation, external: true }),
     }
     // A local follow-up can only use the immediately preceding scroll. Never
@@ -1197,6 +1228,66 @@ export class Session {
     }
   }
 
+  async runWalkthrough(task, cfg, parent) {
+    if (!cfg.guide || !this.host.walkthrough?.run) {
+      throw Error('当前模式不支持引导教学')
+    }
+    task.activity.route = cfg.mode === 'vision' ? 'vision' : 'local'
+    const resumed = Boolean(task.resumed)
+    task.resumed = false
+    const result = await untilAbort(
+      this.host.walkthrough.run({
+        goal: task.goal,
+        revisions: task.revisions,
+        resumed,
+        completedSteps: task.completedSteps,
+        signal: parent,
+        update: (phase, text, extra = {}) => {
+          if (parent.aborted || this.task !== task) return
+          this.update(phase, text, extra)
+        },
+      }),
+      parent,
+    )
+    parent.throwIfAborted()
+    if (this.task !== task) return
+    if (Array.isArray(result?.completedSteps)) task.completedSteps = result.completedSteps
+    if (result?.status === 'cancelled') return
+    if (result?.status === 'paused') {
+      this.controller = null
+      this.update('paused', result.message || '引导教学已暂停，准备好后可继续', {
+        walkthrough: {
+          active: true,
+          status: 'paused',
+          paused: true,
+          reason: result.reason || 'ambiguous',
+          stepNumber: result.step?.stepNumber,
+          generationId: result.generationId,
+          blockedInput: Boolean(result.blockedInput),
+        },
+      })
+      return
+    }
+    if (result?.status === 'complete') {
+      const message = result.message || '引导教学已完成'
+      this.remember(task, message)
+      this.update('done', message, {
+        walkthrough: {
+          active: false,
+          status: 'complete',
+          paused: false,
+          alreadyComplete: Boolean(result.alreadyComplete),
+          completedSteps: result.completedSteps?.length ?? 0,
+          generationId: result.generationId,
+        },
+      })
+      parent.throwIfAborted()
+      this.controller = this.task = null
+      return
+    }
+    throw Error('无法确认引导教学进度，请重试')
+  }
+
   async runTask(task, cfg, previous, parent) {
     // Start external preflight under the same cancellation as the input it guards.
     if (task.prepare) {
@@ -1227,6 +1318,10 @@ export class Session {
       parent.throwIfAborted()
       this.update('done', '已将网址交给浏览器')
       this.controller = this.task = null
+      return
+    }
+    if (task.walkthrough) {
+      await this.runWalkthrough(task, cfg, parent)
       return
     }
     if (task.backgroundBrowser) {

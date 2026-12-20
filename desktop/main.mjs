@@ -60,7 +60,8 @@ import {
 import { defaultVisionSlot, loadConfig, modelMenu, selectModel } from './config.mjs'
 import { createOcrReader, resolveLabel } from './ocr.mjs'
 import { screenRows, textPlan } from './text-model.mjs'
-import { nativePlanner as createNativePlanner, supportsAxTree, verifyScreenGoal, visualReviewer } from './native-route.mjs'
+import { inspectWalkthroughScreen, nativePlanner as createNativePlanner, supportsAxTree, verifyScreenGoal, visualReviewer } from './native-route.mjs'
+import { GuidedWalkthrough, isWalkthroughPauseCommand, isWalkthroughRequest, parseWalkthroughRevision, sanitizeWalkthroughProposal } from './walkthrough.mjs'
 import { landmarks, tagLiveFrame } from './landmarks.mjs'
 import { indexDeepSeek } from './deepseek-vision.mjs'
 import { ControlIndex } from './control-index.mjs'
@@ -81,7 +82,7 @@ import { LocalTts } from './tts.mjs'
 import { createBridgeController } from './bridge.mjs'
 import { createUpdater, resolveMacBundlePath } from './updater.mjs'
 import { claimSingleInstance, revealWindow } from './single-instance.mjs'
-import { assertScreenUnlocked, registerShortcuts, sameWindowUrl, shouldMinimizeOnClose } from './window-policy.mjs'
+import { assertScreenUnlocked, createGuideEscape, registerShortcuts, sameWindowUrl, shouldMinimizeOnClose } from './window-policy.mjs'
 import { macScreenLocked } from './macos.mjs'
 import { createTrayController } from './tray.mjs'
 import { PttSession } from './ptt.mjs'
@@ -753,10 +754,94 @@ async function planNativeDual(task, scene, native, signal, retried = false) {
   })
 }
 
+const walkthroughEngine = new GuidedWalkthrough({
+  async observe(signal) {
+    const frame = await image(signal, true)
+    signal.throwIfAborted()
+    const hash = digest(frame)
+    if (!control) {
+      const controls = await request('controls', null, signal)
+      signal.throwIfAborted()
+      return { frame, hash, controls, state: {} }
+    }
+    const provider = session.config.mode === 'vision' ? selectModel(config, session.config.modelSlot) : null
+    if (provider?.textOnly) {
+      const labels = await ocr.scan(frame, signal, config.ocrLang)
+      signal.throwIfAborted()
+      const ocrRows = screenRows(labels ?? []).map((row) => row.map(([, text]) => text))
+      return { frame, hash, labels, state: { ocrRows } }
+    }
+    return { frame, hash, state: {} }
+  },
+  async inspect(context, observation, signal) {
+    if (session.config.mode !== 'vision') {
+      throw Error('桌面多步引导教学需要视觉模型，请先在设置中连接视觉模型')
+    }
+    if (session.config.modelSlot === 'valen') {
+      throw Error('Valen-Decision 仅支持单步定位，多步引导教学请切换到视觉模型')
+    }
+    const provider = selectModel(config, session.config.modelSlot)
+    if (provider.textOnly) {
+      const raw = await textPlan(
+        provider,
+        {
+          goal: context.goal,
+          config: { ...session.config, guide: true, speed: 'fast', incremental: false },
+          history: [],
+          memory: [],
+          rounds: 1,
+          activity: session.task?.activity,
+          walkthrough: context,
+          controls: observation.controls,
+        },
+        observation.labels,
+        signal,
+      )
+      signal.throwIfAborted()
+      return sanitizeWalkthroughProposal(raw, {
+        language: context.language,
+        currentStep: context.currentStep ?? null,
+      })
+    }
+    const planner = nativePlanner(session.config.modelSlot, provider)
+    return inspectWalkthroughScreen(
+      planner,
+      {
+        goal: context.goal,
+        config: session.config,
+        activity: session.task?.activity,
+        walkthrough: context,
+        controls: observation.controls,
+      },
+      observation,
+      signal,
+    )
+  },
+  overlay(a) {
+    if (control) {
+      mark(a)
+      return
+    }
+    send('walkthroughMark', a)
+  },
+  async movePanel(a, signal) {
+    if (!control) return
+    await control.dodgePanelFor(a, signal)
+  },
+})
+
 const host = {
   timing,
   focusToken,
   focusName: (focus) => control?.driver.focusName?.(focus),
+  walkthrough: {
+    shouldStart: (text, cfg) =>
+      Boolean(cfg?.guide && !(cfg.mode === 'vision' && cfg.modelSlot === 'valen') && isWalkthroughRequest(text)),
+    parseRevision: (text) => parseWalkthroughRevision(text),
+    isPause: (text) => isWalkthroughPauseCommand(text),
+    cancel: (reason) => walkthroughEngine.cancel(reason),
+    run: (options) => walkthroughEngine.run(options),
+  },
   backgroundSearch: (req, signal, onProgress) => backgroundBrowser.run(req, signal, onProgress),
   async openAddress({ url, edge }, signal) {
     if (session.config.dryRun) throw Error('预演模式下禁止打开外部链接或应用')
@@ -1251,7 +1336,19 @@ function speakState(state) {
   void tts.speakStatus(state, win)
 }
 
+function escapeSession() {
+  if (selecting) return
+  stopLive('escape')
+  stopSpeaking('escape')
+  stopMic('escape')
+  session.escape()
+}
+
+const guideEscape = createGuideEscape(globalShortcut, escapeSession)
 const session = new Session(host, (state) => {
+  const needsEscape = control && !control.capabilities.keyState && state.walkthrough?.active && !state.walkthrough.paused
+  const registered = guideEscape(needsEscape)
+  if (needsEscape && !registered) state = { ...state, walkthrough: { ...state.walkthrough, escapeUnavailable: true } }
   if (state.checkingTarget || !['thinking', 'running'].includes(state.phase)) stream.stop()
   else if (state.phase === 'thinking' && session.task?.flow) startStream(turns.current)
   speakState(state)
@@ -1909,7 +2006,11 @@ async function chooseRegion(options) {
   if (selecting) return
   checkDesktopStart()
   stopMic()
-  session.takeOver()
+  if (session.task?.walkthrough) {
+    session.stop('正在切换共享区域，引导教学已停止', 'region-picker')
+  } else {
+    session.takeOver()
+  }
   controlNumbers.invalidate('area_changed')
   const request = typeof options === 'string' ? { language: options } : (options ?? {})
   const display = resolveDisplay(screen, request.displayId ?? null)
@@ -2085,8 +2186,10 @@ async function configure(options, notify = true) {
       control = new Control(electron, win, {
         dryRun: settings.dryRun,
         localAx: settings.localAx && axSessionType() !== 'wayland',
+        axTree: settings.axTree,
         displayId: targetDisplay.id,
         region,
+        guide: settings.guide,
         timing,
         overlay: mark,
         locate: host.locate,
@@ -2096,20 +2199,14 @@ async function configure(options, notify = true) {
           controlNumbers.observeFocus(id)
         },
         scroll: () => controlNumbers.notifyScroll(),
-        escape: () => {
-          if (!selecting) {
-            stopLive('escape')
-            stopSpeaking('escape')
-            stopMic('escape')
-            session.escape()
-          }
-        },
+        escape: escapeSession,
         user: ({ onPanel, changedFocus, duringInput, jitter }) => {
           if (
             !shouldTakeOver({
               phase: session.state.phase,
               countdownMs: session.state.countdownMs,
               navigation: Boolean(session.task?.navigation || session.task?.backgroundBrowser),
+              guide: Boolean(session.config.guide),
               moveTakeover: Boolean(session.config.moveTakeover),
               onPanel,
               changedFocus,
@@ -2764,11 +2861,7 @@ function register() {
         case 'escape':
           pendingPortal?.abort()
           // Desktop Escape is handled independently by the hardware poll when available.
-          if (!control || !control.capabilities?.keyState) {
-            stopLive('escape')
-            stopMic('escape')
-            session.escape()
-          }
+          if (!control || !control.capabilities?.keyState) escapeSession()
           break
         case 'exit':
           closeSession()

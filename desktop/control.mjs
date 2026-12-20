@@ -12,7 +12,7 @@ import {
   sameRect,
 } from './virtual-pointer.mjs'
 import { openX11, openX11Focus } from './x11.mjs'
-import { openMac, openMacFocus } from './macos.mjs'
+import { macScreenLocked, openMac, openMacFocus } from './macos.mjs'
 import { openWindows, openWindowsFocus } from './windows.mjs'
 import { assertScreenUnlocked } from './window-policy.mjs'
 
@@ -184,6 +184,57 @@ export function applyControlCapabilitiesToSettings(settings, capabilities) {
   }
 }
 
+const GUIDE_ONLY_INPUT_ERROR = '仅标注模式不能控制鼠标和键盘'
+
+export function createGuideOnlyDriver(_platform, display, { os = process.platform, screenLocked, focus } = {}) {
+  let closed = false
+  const rejectInput = () => {
+    throw Error(GUIDE_ONLY_INPUT_ERROR)
+  }
+  const checkLocked =
+    typeof screenLocked === 'function'
+      ? screenLocked
+      : os === 'darwin' && process.platform === 'darwin'
+        ? macScreenLocked
+        : undefined
+  return {
+    display,
+    capabilities: Object.freeze({
+      backend: 'guide-only',
+      mode: 'guide-only',
+      captureSource: 'electron',
+      pointerSample: false,
+      pointerButtons: false,
+      keyState: false,
+      emergencyStop: false,
+      takeoverDetection: false,
+      pointerBorrowReturn: false,
+      focusTracking: Boolean(focus),
+      windowActivation: false,
+      pointerInject: false,
+      keyboardInject: false,
+      warnings: Object.freeze([]),
+    }),
+    screenLocked: checkLocked ? () => !closed && Boolean(checkLocked()) : undefined,
+    foreground: () => closed ? null : focus?.foreground() ?? null,
+    focusPid: (id) => closed ? null : focus?.focusPid?.(id) ?? null,
+    sample() {
+      if (closed) throw Error('桌面标注已关闭')
+      return { x: Number.NaN, y: Number.NaN, esc: false, typing: false, buttons: 0 }
+    },
+    activate: rejectInput,
+    move: rejectInput,
+    button: rejectInput,
+    wheel: rejectInput,
+    key: rejectInput,
+    type: async () => rejectInput(),
+    close() {
+      if (!closed) focus?.close?.()
+      closed = true
+    },
+  }
+}
+
 export class Control {
   constructor(platform, panel, callbacks, adapter, os = process.platform) {
     this.panel = panel
@@ -208,13 +259,18 @@ export class Control {
     this.lastBorrowMetrics = null
     this.reviewTargets = new WeakMap()
     this.abortController = new AbortController()
-    const open = adapter ?? (this.dryRun ? createDryRunDriver : { darwin: openMac, linux: openX11, win32: openWindows }[os])
+    const open = adapter ?? (this.dryRun
+      ? createDryRunDriver
+      : callbacks.guide
+        ? createGuideOnlyDriver
+        : { darwin: openMac, linux: openX11, win32: openWindows }[os])
     if (!open) throw Error('此系统暂不支持控制桌面')
-    // Plain dry runs need no native permissions. Local AX gets a read-only focus source.
-    const readFocus = open === createDryRunDriver && callbacks.localAx
-      ? { darwin: openMacFocus, linux: openX11Focus, win32: openWindowsFocus }[os]
-      : null
-    this.driver = open(platform, this.display, readFocus?.())
+    // Only opt-in AX needs a read-only focus source in these modes.
+    const needsFocus =
+      (open === createDryRunDriver && callbacks.localAx) ||
+      (open === createGuideOnlyDriver && (callbacks.localAx || callbacks.axTree))
+    const focus = needsFocus ? { darwin: openMacFocus, linux: openX11Focus, win32: openWindowsFocus }[os]?.() : null
+    this.driver = open(platform, this.display, open === createGuideOnlyDriver ? { os, focus } : focus ?? undefined)
     this.capabilities = normalizeCapabilities(
       this.dryRun && !this.driver.capabilities
         ? {
@@ -246,14 +302,17 @@ export class Control {
       this.close()
       callbacks.fault?.(message)
     })
-    this.timer = setInterval(() => {
-      try {
-        this.observe()
-      } catch (e) {
-        const message = this.driver.capabilities ? e?.message || '无法监测本机输入，已停止控制' : '无法监测本机输入，已停止控制'
-        callbacks.fault(message)
-      }
-    }, 16)
+    this.timer =
+      this.capabilities.backend === 'guide-only' && !this.capabilities.focusTracking
+        ? null
+        : setInterval(() => {
+            try {
+              this.observe()
+            } catch (e) {
+              const message = this.driver.capabilities ? e?.message || '无法监测本机输入，已停止控制' : '无法监测本机输入，已停止控制'
+              callbacks.fault(message)
+            }
+          }, 16)
   }
 
   isDisplayValid() {

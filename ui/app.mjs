@@ -53,6 +53,7 @@ let caps = {},
   onSettingsCodexProgress = null,
   cfg = { ...defaults },
   phase = 'idle',
+  walkthroughState = null,
   currentKind = '',
   reviewId,
   region = null,
@@ -202,7 +203,7 @@ function refresh() {
           : '在这里试用语音或文字指令，操作仅作用于这张海报。',
   )
   $('home').disabled = active || micOn || $('mic').disabled
-  $('pause').hidden = !cfg.desktop || !['running', 'thinking'].includes(phase) || currentKind === 'background-browser'
+  $('pause').hidden = !(cfg.desktop || walkthroughState?.active) || !['running', 'thinking'].includes(phase) || currentKind === 'background-browser'
   $('stop').hidden = !active
   $('stopTts').hidden = !native || !ttsState.speaking
   $('submit').hidden = active && !field.value.trim()
@@ -410,6 +411,7 @@ function render(state) {
   clearInterval(countdownTimer)
   countdownTimer = null
   phase = state.phase
+  walkthroughState = state.walkthrough?.active ? state.walkthrough : null
   currentKind = state.kind || ''
   // The first fresh desktop frame must mask the same panel bounds as the
   // draft. Reserve any previous report's height before replacing its DOM.
@@ -435,24 +437,56 @@ function render(state) {
   }
   if (review || phase === 'error') clearVoiceHints()
   $('feedback').dataset.phase = phase
+  $('feedback').dataset.walkthrough = state.walkthrough?.status || ''
   $('feedback').hidden = compactVoice || (!state.text && !state.backgroundResult)
   if (state.text) {
-    const prefix =
-      (en
-        ? {
-            done: state.report?.requests.length ? 'Model reply  ·  ' : '',
-            thinking: 'Observing  ·  ',
-            review: 'Review  ·  ',
-            running: state.kind === 'background-browser' ? '' : 'Acting  ·  ',
-          }
-        : {
-            done: state.report?.requests.length ? '模型回复  ·  ' : '',
-            thinking: '正在观察  ·  ',
-            review: '请确认  ·  ',
-            running: state.kind === 'background-browser' ? '' : '执行中  ·  ',
-          })[phase] || ''
+    const wt = state.walkthrough
+    let prefix = ''
+    if (wt?.status === 'guiding') {
+      const stepNum = Number.isInteger(wt.stepNumber) && wt.stepNumber > 0 ? wt.stepNumber : 1
+      prefix = pick(`Step ${stepNum}  ·  `, `第 ${stepNum} 步  ·  `, `Paso ${stepNum}  ·  `)
+    } else if (wt?.status === 'observing') {
+      prefix = pick('Guide  ·  ', '引导观察  ·  ', 'Guía  ·  ')
+    } else if (wt?.status === 'paused') {
+      prefix = pick('Guide paused  ·  ', '引导已暂停  ·  ', 'Guía en pausa  ·  ')
+    } else if (wt?.status === 'complete') {
+      prefix = pick('Guide complete  ·  ', '引导完成  ·  ', 'Guía completada  ·  ')
+    } else {
+      prefix =
+        (en
+          ? {
+              done: state.report?.requests.length ? 'Model reply  ·  ' : '',
+              thinking: 'Observing  ·  ',
+              review: 'Review  ·  ',
+              running: state.kind === 'background-browser' ? '' : 'Acting  ·  ',
+            }
+          : {
+              done: state.report?.requests.length ? '模型回复  ·  ' : '',
+              thinking: '正在观察  ·  ',
+              review: '请确认  ·  ',
+              running: state.kind === 'background-browser' ? '' : '执行中  ·  ',
+            })[phase] || ''
+    }
     $('status').textContent = prefix + t(state.text)
     $('status').title = state.text
+  }
+  const wtMeta = $('walkthroughMeta')
+  if (wtMeta) {
+    const wt = state.walkthrough
+    if (wt?.active) {
+      wtMeta.hidden = false
+      const metaText =
+        wt.status === 'guiding'
+          ? t('请你操作 — 等待界面变化确认')
+          : wt.status === 'paused'
+            ? t('已暂停 — 准备好后点击「继续引导」')
+            : t('只读观察中 — 不会控制鼠标或键盘')
+      wtMeta.textContent = wt.escapeUnavailable ? t('全局 Esc 不可用，请点击停止或在面板内按 Esc') : metaText
+      wtMeta.title = wtMeta.textContent
+    } else {
+      wtMeta.hidden = true
+      wtMeta.textContent = ''
+    }
   }
   const badge = $('approvedApp')
   badge.hidden = !state.approvedApp
@@ -464,6 +498,8 @@ function render(state) {
   if ($('messageRecipient').hidden) $('messageRecipient').textContent = ''
   renderBackgroundApproval(review ? state.backgroundApproval || null : null)
   $('resume').hidden = phase !== 'paused'
+  const resumeLabel = $('resumeLabel')
+  if (resumeLabel) resumeLabel.textContent = t(walkthroughState?.active ? '继续引导' : '继续执行')
   $('dismiss').hidden = review || ['paused', 'running', 'thinking'].includes(phase)
   if (review) {
     const ms = state.countdownMs > 0 ? state.countdownMs : 0
@@ -1354,6 +1390,12 @@ function event(op, data) {
       $('voiceStage').textContent = t(stage) || ''
       break
     }
+    case 'walkthroughMark': {
+      if (!cfg.desktop && data && ['mark', 'arrow', 'draw', 'clear'].includes(data.name)) {
+        ink($('ink'), data)
+      }
+      break
+    }
     case 'voicePreview': {
       const layer = $('ink')
       if (data?.name === 'clearPreview') ink(layer, data)
@@ -1577,7 +1619,12 @@ document.addEventListener('keydown', (e) => {
       closeSettings(true)
       return
     }
-    // The desktop driver owns the emergency stop, even while the panel has focus.
+    // Guide-only drivers cannot see keystrokes. Keep a focused-panel fallback.
+    if (cfg.desktop && cfg.guide) {
+      e.preventDefault()
+      call('escape').catch(report)
+      return
+    }
     if (cfg.desktop) return
     e.preventDefault()
     if (document.activeElement === field && field.value.length) {
@@ -3258,7 +3305,7 @@ if (native) {
 }
 setupLab(
   () => {
-    if (['running', 'thinking'].includes(phase)) call('pause')
+    if (['running', 'thinking'].includes(phase) && !walkthroughState?.active) call('pause')
   },
   (a) => {
     if (native && a) call('anchors', a)
