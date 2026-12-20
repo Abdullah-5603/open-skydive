@@ -58,7 +58,17 @@ import { indexDeepSeek } from './deepseek-vision.mjs'
 import { ControlIndex } from './control-index.mjs'
 import { planWithGoalCheck, requiresSave } from './goal-check.mjs'
 import { MAC_SETTINGS_URLS, runDoctor } from './doctor.mjs'
-import { resolveVoice } from './speech.mjs'
+import {
+  DEFAULT_SPEECH_PACK,
+  MULTILINGUAL_SPEECH_PACK,
+  getSpeechPack,
+  listSpeechPacks,
+  normalizeSpeechLanguage,
+  normalizeSpeechPackId,
+  parseSpeechPackId,
+  resolveSpeechSelection,
+  resolveVoicePack,
+} from './speech.mjs'
 import { LocalTts } from './tts.mjs'
 import { createBridgeController } from './bridge.mjs'
 import { createUpdater } from './updater.mjs'
@@ -157,6 +167,9 @@ let mic = false,
   standby = false,
   practiceReady = false,
   speechWarmupEnabled = process.env.SKYDIVE_SPEECH_WARMUP !== '0',
+  speechPack,
+  speechLanguage = 'zh',
+  speechPrefsInitialized = false,
   openedMicAt = -Infinity,
   utteranceId = 0,
   onset,
@@ -171,21 +184,48 @@ const executedActions = new WeakMap()
 const send = (op, value) => {
   if (win && !win.isDestroyed()) win.webContents.send('event', op, value)
 }
-const activeVoice = () =>
-  resolveVoice({
+function speechResolveOpts() {
+  return {
     voicePath: config.voicePath,
     env: process.env,
     resourcesPath: process.resourcesPath,
     appRoot: root,
+  }
+}
+
+function speechPacksSnapshot() {
+  const list = listSpeechPacks(speechResolveOpts())
+  const byId = Object.fromEntries(list.map((item) => [item.id, item]))
+  const selection = resolveSpeechSelection({
+    pack: speechPack,
+    language: speechLanguage,
+    packs: byId,
   })
-const activeVoiceDir = () => activeVoice()?.dir
+  return { list, byId, selection }
+}
+
+function activeSpeechConfig(speed = session.config.speed) {
+  const { byId, selection } = speechPacksSnapshot()
+  const resolved = byId[selection.effectivePack]
+  return {
+    path: resolved?.dir,
+    pack: selection.effectivePack,
+    language: selection.language,
+    speed,
+    ready: selection.ready,
+  }
+}
+
 const voiceTest = createVoiceTest({
   speech,
   audio,
   send,
   busy: () => testingMic || mic || ptt.isActive() || control || pendingPortal || session.controller,
   allowMic: () => process.platform !== 'darwin' || systemPreferences.askForMediaAccess('microphone'),
-  getConfig: () => ({ path: activeVoiceDir(), speed: session.config.speed }),
+  getConfig: () => {
+    const cfg = activeSpeechConfig(session.config.speed)
+    return { path: cfg.path, speed: cfg.speed, pack: cfg.pack, language: cfg.language }
+  },
 })
 function restrict(w) {
   w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
@@ -1134,7 +1174,7 @@ function preferredWarmSpeed() {
 // Preload local recognizer weights in the background without opening the mic
 // or requesting audio capture permissions.
 function warmSpeech(speed = preferredWarmSpeed()) {
-  const voiceDir = activeVoiceDir()
+  const active = activeSpeechConfig(speed)
   if (
     !speechWarmupEnabled ||
     mic ||
@@ -1144,13 +1184,15 @@ function warmSpeech(speed = preferredWarmSpeed()) {
     win.isDestroyed() ||
     !win.isVisible() ||
     win.isMinimized() ||
-    !voiceDir
+    !active.ready
   )
     return false
   const started = performance.now()
   return speech.warm({
-    path: voiceDir,
-    speed,
+    path: active.path,
+    speed: active.speed,
+    pack: active.pack,
+    language: active.language,
     onWarm: () => timing('speechWarm', started),
     onError: () => {},
   })
@@ -1984,28 +2026,38 @@ async function startMic(options = false) {
     throw Error('麦克风权限未开启')
   }
   if (run !== voiceRun) return
-  const voiceDir = activeVoiceDir()
-  if (!voiceDir) {
+  const active = activeSpeechConfig(session.config.speed)
+  if (!active.ready) {
     if (isPtt && ptt.currentId() === pttId) ptt.cancel('voice-pack-missing')
-    throw Error('运行 npm run voice:install 安装中英语音包')
+    throw Error(
+      active.pack === MULTILINGUAL_SPEECH_PACK
+        ? '请先下载或导入多语言离线语音包'
+        : '运行 npm run voice:install 安装中英语音包',
+    )
   }
   audio.claimInput({
     id: 'local-mic',
     stop: (reason) => stopMic(reason),
   })
   const started = performance.now()
+  const streamingPack = Boolean(getSpeechPack(active.pack).streaming)
   bargeInOnset = new VoiceOnset()
-  if (!isPtt && !inStudio && (session.config.incremental || session.config.fastDecision)) {
+  // Non-streaming Whisper + Silero VAD emits no partials until utterance end + decode.
+  // Skip acoustic streaming-partial onset quarantine so >2.2s utterances are never dropped.
+  if (!isPtt && !inStudio && streamingPack && (session.config.incremental || session.config.fastDecision)) {
     onset = new VoiceOnset(timing)
   }
   speech.start({
-    path: voiceDir,
-    speed: session.config.speed,
-    lookahead: isPtt
-      ? false
-      : session.config.continuous
-        ? 'continuous'
-        : session.config.incremental && !session.config.localOcr,
+    path: active.path,
+    speed: active.speed,
+    pack: active.pack,
+    language: active.language,
+    lookahead:
+      isPtt || active.pack !== DEFAULT_SPEECH_PACK
+        ? false
+        : session.config.continuous
+          ? 'continuous'
+          : session.config.incremental && !session.config.localOcr,
     onError() {
       if (run === voiceRun) fault('语音模型启动失败，请检查模型文件')
     },
@@ -2072,8 +2124,8 @@ function permissionHandlers() {
   })
 }
 
-async function installSpeechPack(mode) {
-  const args = [join(root, 'tools', 'voice-install.mjs')]
+async function installSpeechPack(mode, pack) {
+  const args = [join(root, 'tools', 'voice-install.mjs'), '--pack', pack]
   const offline = mode === 'offline'
   if (offline) {
     const picked = await dialog.showOpenDialog(win, {
@@ -2083,7 +2135,7 @@ async function installSpeechPack(mode) {
     if (picked.canceled || !picked.filePaths?.[0]) return { canceled: true }
     const archive = picked.filePaths[0]
     if (!/\.tar\.bz2$/i.test(archive)) throw Error('请选择 .tar.bz2 格式的离线语音包归档')
-    args.push('--archive', archive)
+    args.push('--archive', archive, '--offline-only')
   }
   const useMirrors = mode === 'mirrors'
   const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
@@ -2105,7 +2157,8 @@ async function installSpeechPack(mode) {
     await download
   } catch (error) {
     if (offline) {
-      if (error.stderr?.includes('校验失败')) throw Error('离线语音归档校验失败，请确认文件完整且为官方中英语音包')
+      if (error.stderr?.includes('silero_vad.onnx')) throw Error('离线导入多语言语音包需要同目录下的 silero_vad.onnx')
+      if (error.stderr?.includes('校验失败')) throw Error('离线语音归档校验失败，请确认文件完整且为官方语音包')
       throw Error('离线语音归档导入失败，请检查文件后重试')
     }
     // voice-install exits with 2 when the source fails. Local I/O errors can't be fixed by mirrors.
@@ -2114,15 +2167,27 @@ async function installSpeechPack(mode) {
     }
     throw Error('语音包安装失败，请检查磁盘空间和写入权限')
   }
-  const voice = activeVoice()
+  const voice = resolveVoicePack(pack, speechResolveOpts())
   if (!voice) throw Error('请检查语音包路径')
   warmSpeech()
-  return { voice: true, voiceSource: voice.source }
+  return speechStatus()
+}
+
+function speechStatus() {
+  const { list: speechPacks, byId, selection } = speechPacksSnapshot()
+  const resolvedVoice = byId[selection.effectivePack]
+  return {
+    voice: selection.ready,
+    voiceSource: resolvedVoice?.source || null,
+    speechPack: selection.effectivePack,
+    speechRequestedPack: speechPack,
+    speechLanguage: selection.language,
+    speechPacks,
+  }
 }
 
 function capabilities() {
   const axSupported = supportsAxTree()
-  const voice = activeVoice()
   return {
     connection: { ...setup.status(), hasSaved: setup.hasSaved() },
     standby,
@@ -2137,8 +2202,7 @@ function capabilities() {
     fastDecider: fastProvider ? { name: fastProvider.name, model: fastProvider.model, endpoint: fastProvider.endpoint } : null,
     goalVerifier: goalVerifier ? { name: goalVerifier.name, endpoint: goalVerifier.endpoint } : null,
     defaultVisionSlot: defaultVisionSlot(config),
-    voice: Boolean(voice),
-    voiceSource: voice?.source || null,
+    ...speechStatus(),
     speechWarmup: speechWarmupEnabled,
     speechWarmupDisabledByEnv: process.env.SKYDIVE_SPEECH_WARMUP === '0',
     tts: tts.status(),
@@ -2250,6 +2314,7 @@ function register() {
       switch (op) {
         case 'boot':
           trayController?.setLanguage(data)
+          if (!speechPrefsInitialized) speechLanguage = data === 'zh' ? 'zh' : 'en'
           return capabilities()
         case 'expand':
           if (standby) makeStudio()
@@ -2262,14 +2327,37 @@ function register() {
         case 'voiceTest':
           if (!Number.isSafeInteger(data?.id)) return false
           if (data.stop) return voiceTest.stop(data.id)
-          if (!activeVoiceDir()) return 'missing'
+          if (!activeSpeechConfig().ready) return 'missing'
           return await voiceTest.start(data.id)
         case 'stopTts':
           return stopSpeaking('ui-stop')
         case 'setSpeechPrefs': {
+          let speechChanged = false
           if (data && typeof data === 'object') {
             if (typeof data.language === 'string') tts.setLanguage(data.language)
             if (typeof data.ttsHeadphones === 'boolean') tts.setHeadphones(data.ttsHeadphones)
+            if (typeof data.speechPack === 'string') {
+              const nextPack = normalizeSpeechPackId(data.speechPack, speechPack ?? DEFAULT_SPEECH_PACK)
+              if (nextPack !== speechPack) {
+                speechPack = nextPack
+                speechChanged = true
+              }
+              speechPrefsInitialized = true
+            }
+            if (typeof data.speechLanguage === 'string') {
+              const nextLang = normalizeSpeechLanguage(data.speechLanguage, speechLanguage)
+              if (nextLang !== speechLanguage) {
+                speechLanguage = nextLang
+                speechChanged = true
+              }
+              speechPrefsInitialized = true
+            }
+            if (speechChanged) {
+              if (voiceTest.active) voiceTest.stop(undefined, { cancelled: true })
+              if (mic || ptt.isActive()) stopMic('speech-switch')
+              if (!activeSpeechConfig().ready) speech.close()
+              else if (speechWarmupEnabled && (standby || control || practiceReady)) warmSpeech()
+            }
             if (typeof data.speechWarmup === 'boolean' && process.env.SKYDIVE_SPEECH_WARMUP !== '0') {
               speechWarmupEnabled = data.speechWarmup
               if (!speechWarmupEnabled && !mic && !voiceTest.active) speech.close()
@@ -2281,6 +2369,7 @@ function register() {
             speechWarmup: speechWarmupEnabled,
             speechWarmupDisabledByEnv: process.env.SKYDIVE_SPEECH_WARMUP === '0',
             tts: tts.status(),
+            ...speechStatus(),
           }
         }
         case 'permissions':
@@ -2411,13 +2500,15 @@ function register() {
         case 'installVoice': {
           if (installing) return await installing
           // A reloaded window may rejoin a download, but must never start one.
-          const voice = activeVoice()
-          if (voice) return { voice: true, voiceSource: voice.source }
-          if (data === 'watch') return { voice: false }
+          const mode = typeof data === 'string' ? data : data?.mode
+          if (mode === 'watch') return speechStatus()
+          const pack = parseSpeechPackId(data?.pack ?? speechPack ?? DEFAULT_SPEECH_PACK)
+          if (!pack) throw Error('不支持的语音包')
+          if (resolveVoicePack(pack, speechResolveOpts())) return speechStatus()
           if (selecting || config.voicePath) throw Error('请检查语音包路径')
-          const mode = op === 'importVoice' ? 'offline' : data === 'mirrors' ? 'mirrors' : 'direct'
-          voiceProgress = mode === 'offline' ? null : ''
-          installing = installSpeechPack(mode).finally(() => {
+          const source = op === 'importVoice' ? 'offline' : mode === 'mirrors' ? 'mirrors' : 'direct'
+          voiceProgress = source === 'offline' ? null : ''
+          installing = installSpeechPack(source, pack).finally(() => {
             installing = null
             voiceProgress = ''
           })
@@ -2686,7 +2777,7 @@ else app.whenReady().then(async () => {
       isDesktopActive: () => !!control,
       isSelecting: () => !!selecting,
       hasGlobalShortcut: () => Boolean(shortcut || voiceShortcut),
-      canRevealListen: () => Boolean(activeVoiceDir() && !selecting),
+      canRevealListen: () => Boolean(activeSpeechConfig().ready && !selecting),
       onStopAll: (reason) => suspendCaptureAndBridge(reason),
       onResumeDesktopGate: () => bridge?.resumeDesktop?.(),
       onRevealWindow: () => revealWindow(win),
@@ -2731,7 +2822,7 @@ else app.whenReady().then(async () => {
       electron.powerMonitor.getSystemIdleState(1) === 'locked' ||
       (process.platform === 'darwin' && macScreenLocked()),
     isCaptureBlocked: () => Boolean(trayController?.captureBlocked() || selecting || recordingShortcuts),
-    hasVoicePack: () => Boolean(activeVoiceDir()),
+    hasVoicePack: () => activeSpeechConfig().ready,
     isRealtimeActive: () => Boolean(liveMic || (audio.inputOwner && audio.inputOwner.id !== 'local-mic')),
     onStart: async (pttId) => {
       if (!win || win.isDestroyed() || selecting || recordingShortcuts || standby || (!control && !practiceReady)) {
@@ -2795,7 +2886,7 @@ else app.whenReady().then(async () => {
           send('globalPttBlocked', { reason: 'realtime-active', source: 'voiceToggle' })
           return
         }
-        if (!activeVoiceDir()) {
+        if (!activeSpeechConfig().ready) {
           send('globalPttBlocked', { reason: 'voice-pack-missing', source: 'voiceToggle' })
           return
         }

@@ -1,7 +1,7 @@
 import { en, lang, pick, t, connectionMessage, probeMessage } from './language.mjs'
 import { createDesktopTrial } from './desktop-trial.mjs'
 import { defaults } from '../src/session.mjs'
-import { phraseMatch, testPhrase } from '../src/voice-test.mjs'
+import { phraseMatch, testPhraseFor } from '../src/voice-test.mjs'
 import { DEFAULT_OPENAI_MODEL } from '../src/openai-models.mjs'
 import { inspectApiKey, providerHost, requiresProviderConfirmation } from '../src/key-detect.mjs'
 import { migrateAskPolicy } from '../src/safety-floor.mjs'
@@ -354,13 +354,28 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
   })
 
   let checkId = 0
-  const phrase = pick(testPhrase.en, testPhrase.zh, testPhrase.en)
-  const phraseHint = pick(
-    `Say “${phrase}”. This local test sends no audio and runs no commands. It stops after 12 seconds.`,
-    `请说「${phrase}」。仅在本机识别，不上传音频，不执行指令，12 秒后自动停止。`,
-    `Di “${phrase}” (el paquete sin conexión predeterminado admite inglés y chino). Esta prueba local no envía audio ni ejecuta comandos. Se detiene en 12 segundos.`,
-  )
-  const missingPack = t('请先安装离线语音包，再测试短语。')
+  let lastPhraseKey = ''
+  const currentSpeechLanguage = () => caps?.speechLanguage || (en ? 'en' : 'zh')
+  const currentSpeechPack = () => caps?.speechPack || 'zh-en'
+  const currentPhrase = () => testPhraseFor(currentSpeechLanguage(), en)
+  const phraseHint = () => {
+    const lang = currentSpeechLanguage()
+    const phrase = currentPhrase()
+    const seconds = currentSpeechPack() === 'multilingual' ? 15 : 12
+    const example = lang === 'auto'
+    return pick(
+      (example ? `Say a short phrase (e.g. “${phrase}”).` : `Say “${phrase}”.`) +
+        ` This local test sends no audio and runs no commands. It stops after ${seconds} seconds.`,
+      (example ? `请说一句短语（如「${phrase}」）。` : `请说「${phrase}」。`) +
+        `仅在本机识别，不上传音频，不执行指令，${seconds} 秒后自动停止。`,
+      (example ? `Di una frase corta (por ejemplo, «${phrase}»).` : `Di «${phrase}».`) +
+        ` Esta prueba local no envía audio ni ejecuta comandos. Se detiene a los ${seconds} segundos.`,
+    )
+  }
+  const missingPack = () =>
+    currentSpeechPack() === 'multilingual'
+      ? t('请先下载或导入多语言离线语音包')
+      : t('请先安装离线语音包，再测试短语。')
   const noSound = t('未检测到声音，请检查静音开关或更换输入设备。')
   const missed = t('没有听到测试短语，请靠近麦克风再说一次。')
 
@@ -390,7 +405,7 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
     if (test) {
       call('voiceTest', { id, stop: true })
       $('checkPhraseLabel').textContent = t('开始测试')
-      $('phraseResult').textContent = message || phraseHint
+      $('phraseResult').textContent = message || (caps?.voice ? phraseHint() : missingPack())
     } else {
       call('testMic', false)
       $('checkMicLabel').textContent = t('开始检测')
@@ -423,7 +438,8 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
       if (check !== micCheck) return
       if (!opened) return stopCheck()
       if (check.test) {
-        $('phraseResult').textContent = pick(`Say “${phrase}” now.`, `请说「${phrase}」。`, `Di “${phrase}” ahora.`)
+        const phrase = currentPhrase()
+        $('phraseResult').textContent = pick(`Say “${phrase}” now.`, `请说「${phrase}」。`, `Di «${phrase}» ahora.`)
       } else {
         $('micResult').textContent = t('请说几句话，看看音量条是否移动。')
         check.timer = setTimeout(() => stopCheck(check.heard ? t('已检测到声音，麦克风可用。') : noSound), 6000)
@@ -446,8 +462,14 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
       $('phraseResult').textContent = '… ' + data.text
       return
     }
-    const result = phraseMatch(data.text, phrase) ? t('识别正确，本地语音可用。') : missed
-    stopCheck(pick(`“${data.text}” ${result}`, `「${data.text}」${result}`, `“${data.text}” ${result}`))
+    const lang = currentSpeechLanguage()
+    const result =
+      lang === 'auto'
+        ? t('已在本机识别，未触发任何操作。')
+        : phraseMatch(data.text, currentPhrase())
+          ? t('识别正确，本地语音可用。')
+          : missed
+    stopCheck(en ? `“${data.text}” ${result}` : `「${data.text}」${result}`)
   }
 
   async function startCheck(test) {
@@ -461,7 +483,7 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
     try {
       const allowed = test ? await call('voiceTest', { id: check.id }) : await call('testMic', true)
       if (check !== micCheck) return
-      if (allowed === 'missing') return stopCheck(missingPack)
+      if (allowed === 'missing') return stopCheck(missingPack())
       if (!allowed) return stopCheck(t('请先停止当前的语音或桌面控制'))
       if (!test) return capture(check)
     } catch (error) {
@@ -514,7 +536,7 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
     stopCheck()
     if (trial.isActive() && name !== 'trial') trial.leaveView()
     cancelPendingCodexOps()
-    $('phraseResult').textContent = caps.voice ? phraseHint : missingPack
+    $('phraseResult').textContent = caps.voice ? phraseHint() : missingPack()
     if (compact && name !== 'compact') call('expand')
     compact = name === 'compact'
     switching = false
@@ -1449,10 +1471,11 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
       : slot === 'codex'
         ? pick('Uses your Codex plan.', '使用你的 Codex 账号额度。', 'Usa tu cuota de Codex.')
         : pick('API fees may apply.', '可能计费。', 'Pueden aplicarse cargos de API.')
+    const sharesPartials = !axEnabled && currentSpeechPack() === 'zh-en'
     const shared = pick(
-      `Audio stays local. ${recipient} receives ${axEnabled ? '' : 'partial transcripts, '}commands, recent actions and images of ${launchArea}. ${endpointNote}`,
-      `语音在本机识别。${recipient} 接收${axEnabled ? '' : '转写片段、'}指令、近期操作和${launchArea}截图。${endpointNote}`,
-      `El audio se queda local. ${recipient} recibe ${axEnabled ? '' : 'fragmentos transcritos, '}comandos, acciones recientes e imágenes de ${launchArea}. ${endpointNote}`,
+      `Microphone audio stays local with offline speech recognition. ${recipient} receives ${sharesPartials ? 'partial transcripts, ' : ''}transcribed and typed commands, recent actions and images of ${launchArea}. ${endpointNote}`,
+      `离线识别时，麦克风音频留在本机。${recipient} 接收${sharesPartials ? '转写片段、' : ''}语音转写和键入的指令、近期操作和${launchArea}截图。${endpointNote}`,
+      `Con el reconocimiento sin conexión, el audio del micrófono se queda en el dispositivo. ${recipient} recibe ${sharesPartials ? 'transcripciones parciales, ' : ''}comandos transcritos y escritos, acciones recientes e imágenes de ${launchArea}. ${endpointNote}`,
     )
     const controlNote = guideEnabled
       ? en
@@ -1539,16 +1562,32 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
     $('launchLocalScan').disabled = busy || localScanning
     $('launchAx').disabled = busy || !canAx
     $('launchAskPolicy').disabled = busy || missingDisplay
-    if ($('checkPhrase').disabled !== !caps.voice) {
-      $('phraseResult').textContent = caps.voice ? phraseHint : missingPack
+    const speechLang = currentSpeechLanguage()
+    const speechPack = currentSpeechPack()
+    if ($('launchSpeechLang').value !== speechLang) $('launchSpeechLang').value = speechLang
+    if ($('launchSpeechPack').value !== speechPack) $('launchSpeechPack').value = speechPack
+    const phraseKey = `${Boolean(caps.voice)}:${speechPack}:${speechLang}`
+    if ($('checkPhrase').disabled !== !caps.voice || (!micCheck && phraseKey !== lastPhraseKey)) {
+      $('phraseResult').textContent = caps.voice ? phraseHint() : missingPack()
       $('checkPhrase').disabled = !caps.voice
+      lastPhraseKey = phraseKey
     }
+    const sizeLabel = speechPack === 'multilingual' ? '198 MB' : '134 MB'
+    $('launchSpeechNote').textContent = speechPack === 'multilingual'
+      ? pick(
+          'Whisper Base + Silero VAD recognizes Bengali, Hindi, Chinese and English locally. For offline import, put silero_vad.onnx next to the .tar.bz2 file. A connected remote model may receive transcripts and screenshots.',
+          'Whisper Base + Silero VAD 在本机识别孟加拉语、印地语、中文和英文。离线导入时请将 silero_vad.onnx 与 .tar.bz2 归档放在同一目录。连接远程模型后，转写文字和画面可能发给该模型。',
+          'Whisper Base + Silero VAD reconoce bengalí, hindi, chino e inglés en el dispositivo. Para importar sin conexión, coloca silero_vad.onnx junto al archivo .tar.bz2. El modelo remoto conectado puede recibir transcripciones y capturas.',
+        )
+      : t(caps.voice && caps.voiceSource === 'bundled'
+          ? '已内置中英语音包，断网即可离线使用。'
+          : '从 GitHub 下载并校验，或导入本地 .tar.bz2 离线归档，安装后可离线使用。')
     if (!voiceState) return
     const loading = voiceState === 'loading' || voiceState === 'importing'
     const failed = voiceState === 'failed' || voiceState === 'importFailed'
     $('launchVoice').hidden = caps.voice || loading || !caps.canInstallVoice
     $('launchImportVoice').hidden = caps.voice || loading || !caps.canInstallVoice
-    $('launchVoice').textContent = voiceState === 'failed' ? t('重新下载') : pick('Download', t('下载语音包'), 'Descargar') + ' · 134 MB'
+    $('launchVoice').textContent = voiceState === 'failed' ? t('重新下载') : pick('Download', t('下载语音包'), 'Descargar') + ' · ' + sizeLabel
     $('launchVoice').title = t('从 GitHub 下载，仅用文字可跳过')
     $('launchImportVoice').title = t('选择本地已下载的 .tar.bz2 语音归档，校验 SHA-256 后离线安装')
     $('launchVoiceState').hidden = !$('launchVoice').hidden && !failed
@@ -1566,13 +1605,6 @@ export function createLaunch({ call, connected, settings, practice, micDevice, g
                 : '请检查语音包路径',
     )
     $('launchVoiceState').dataset.ready = String(!!caps.voice)
-    if ($('launchSpeechNote')) {
-      $('launchSpeechNote').textContent = t(
-        caps.voice && caps.voiceSource === 'bundled'
-          ? '已内置中英语音包，断网即可离线使用。'
-          : '从 GitHub 下载并校验，或导入本地 .tar.bz2 离线归档，安装后可离线使用。',
-      )
-    }
   }
 
   function resetTest() {

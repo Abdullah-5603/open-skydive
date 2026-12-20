@@ -103,6 +103,21 @@ export async function checkIncrementalUI(browser, origin, lang) {
     window.calls = []
     window.openedSettings = []
     let doctorLoads = 0
+    const installedPacks = { 'zh-en': !fresh, multilingual: false }
+    let speechPack = 'zh-en'
+    let speechLanguage = location.search.includes('lang=en') ? 'en' : 'zh'
+    const speechSnapshot = () => {
+      const effectivePack = ['bn', 'hi', 'auto'].includes(speechLanguage) ? 'multilingual' : speechPack
+      return {
+        voice: installedPacks[effectivePack],
+        speechPack: effectivePack,
+        speechLanguage,
+        speechPacks: [
+          { id: 'zh-en', installed: installedPacks['zh-en'] },
+          { id: 'multilingual', installed: installedPacks.multilingual },
+        ],
+      }
+    }
     window.sky = {
       audio(samples, id) {
         window.testAudioId = id
@@ -113,15 +128,20 @@ export async function checkIncrementalUI(browser, origin, lang) {
       reply() {},
       async call(op, data) {
         window.calls.push(op)
-        if (op === 'boot' && fresh) return empty
+        if (op === 'boot' && fresh) return { ...empty, ...speechSnapshot() }
         if (op === 'exit') return window.receive('configured', empty.settings)
         if (op === 'importVoice') {
           if (window.importError) return { error: window.importError }
-          return window.importResult || { canceled: true }
+          if (!window.importResult) return { canceled: true }
+          installedPacks[data.pack] = true
+          return { ...window.importResult, ...speechSnapshot() }
         }
         if (op === 'installVoice') {
-          if (!window.holdDownload) return { voice: true }
-          window.downloadMode = data
+          if (!window.holdDownload) {
+            installedPacks[data.pack] = true
+            return speechSnapshot()
+          }
+          window.downloadMode = data.mode
           return new Promise((resolve) => { window.finishDownload = resolve })
         }
         if (op === 'testMic') return (window.testingMic = data)
@@ -544,8 +564,11 @@ export async function checkIncrementalUI(browser, origin, lang) {
         }
         if (op === 'setSpeechPrefs') {
           window.speechPrefs = data
+          if (data?.speechPack) speechPack = data.speechPack
+          if (data?.speechLanguage) speechLanguage = data.speechLanguage
           return {
             speechWarmup: data.speechWarmup !== false,
+            ...speechSnapshot(),
             tts: {
               available: true,
               enabled: Boolean(data.ttsEnabled),
@@ -707,6 +730,54 @@ export async function checkIncrementalUI(browser, origin, lang) {
   await startPhrase()
   await page.evaluate(() => window.dispatchEvent(new Event('blur')))
   assert.equal(await page.evaluate(() => window.phraseId), null)
+  // Multilingual pack selection, failed offline SHA-256 import rollback, native bn/hi/auto phrase test,
+  // and shared language sync between #launchAudio and Settings.
+  await $('launchSpeechLang').selectOption('bn')
+  assert.equal(await $('launchSpeechPack').inputValue(), 'multilingual')
+  assert(await $('checkPhrase').isDisabled())
+  assert.match(await $('launchVoice').innerText(), /198 MB/)
+  assert(await $('launchImportVoice').isVisible())
+  await page.evaluate(() => { window.importError = '离线语音归档校验失败，请确认文件完整且为官方语音包' })
+  await $('launchImportVoice').click()
+  assert.equal(await $('launchVoiceState').getAttribute('data-ready'), 'false')
+  assert.match(await $('launchVoiceState').innerText(), lang === 'en' ? /SHA-256/ : /校验失败/)
+  // Switching back to zh/en keeps the already-installed default zh-en pack ready!
+  await $('launchSpeechLang').selectOption(lang === 'en' ? 'en' : 'zh')
+  assert.equal(await $('launchSpeechPack').inputValue(), 'zh-en')
+  await page.waitForSelector('#launchVoiceState[data-ready=true]')
+  assert(await $('checkPhrase').isEnabled())
+  // Import multilingual archive cleanly and verify native Bengali, Hindi and auto phrase tests have zero side effects.
+  await $('launchSpeechLang').selectOption('bn')
+  await page.evaluate(() => { delete window.importError; window.importResult = { voice: true, voiceSource: 'cache' } })
+  await $('launchImportVoice').click()
+  await page.waitForSelector('#launchVoiceState[data-ready=true]')
+  assert(await $('checkPhrase').isEnabled())
+  assert((await $('phraseResult').innerText()).includes('নিচে স্ক্রোল করুন'))
+  const bnId = await startPhrase()
+  await emit('voiceTest', { id: bnId, text: 'নিচে স্ক্রোল করুন', final: true })
+  assert.match(await $('phraseResult').innerText(), /নিচে স্ক্রোল করুন/)
+  assert.match(await $('phraseResult').innerText(), lang === 'en' ? /Recognized correctly/ : /识别正确/)
+  await $('launchSpeechLang').selectOption('hi')
+  assert((await $('phraseResult').innerText()).includes('नीचे स्क्रॉल करें'))
+  const hiId = await startPhrase()
+  await emit('voiceTest', { id: hiId, text: 'नीचे स्क्रॉल करें', final: true })
+  assert.match(await $('phraseResult').innerText(), /नीचे स्क्रॉल करें/)
+  assert.match(await $('phraseResult').innerText(), lang === 'en' ? /Recognized correctly/ : /识别正确/)
+  await $('launchSpeechLang').selectOption('auto')
+  const autoId = await startPhrase()
+  await emit('voiceTest', { id: autoId, text: 'বাংলা 테스트', final: true })
+  assert.match(await $('phraseResult').innerText(), /বাংলা/)
+  assert.match(await $('phraseResult').innerText(), lang === 'en' ? /No command was run/ : /未触发任何操作/)
+  // Settings shares the exact same language & pack state with #launchAudio.
+  await $('launchSettings').click()
+  await $('advanced').locator('summary').click()
+  assert.equal(await $('speechLanguage').inputValue(), 'auto')
+  assert.equal(await $('speechPack').inputValue(), 'multilingual')
+  await $('speechLanguage').selectOption(lang === 'en' ? 'en' : 'zh')
+  assert.equal(await $('speechPack').inputValue(), 'zh-en')
+  await $('closeSettings').click()
+  assert.equal(await $('launchSpeechLang').inputValue(), lang === 'en' ? 'en' : 'zh')
+  assert.equal(await $('launchSpeechPack').inputValue(), 'zh-en')
   await startPhrase()
   await $('voiceDesktop').click()
   assert.equal(await page.evaluate(() => window.phraseId), null)
@@ -742,11 +813,12 @@ export async function checkIncrementalUI(browser, origin, lang) {
   await $('brainDual').click()
   assert.equal(await $('brainDual').getAttribute('aria-pressed'), 'true')
   assert.match(await $('brainHint').innerText(), /独立|independently/)
+  assert.match(await $('launchDisclosure').innerText(), lang === 'en' ? /Microphone audio stays local/ : /麦克风音频留在本机/)
   assert(!(await $('launchPrelocate').isChecked()))
   await emit('voiceToggle')
   assert(
     await page.evaluate(() => window.calls.every((op) =>
-      ['boot', 'anchors', 'installVoice', 'testMic', 'voiceTest', 'permissions', 'openSettings'].includes(op))),
+      ['boot', 'anchors', 'pause', 'installVoice', 'importVoice', 'setSpeechPrefs', 'testMic', 'voiceTest', 'permissions', 'openSettings'].includes(op))),
   )
   await $('launchStart').click()
   await page.waitForSelector('body.desktop')
