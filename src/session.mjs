@@ -675,6 +675,10 @@ export class Session {
   }
 
   observeFocus(focus) {
+    if (this.lastFocus !== undefined && focus !== this.lastFocus) {
+      this.host.invalidateControlNumbers?.('focus_changed')
+    }
+    this.lastFocus = focus
     if (!this.task) return
     const prev = this.task.lastObservedFocus !== undefined ? this.task.lastObservedFocus : this.task.focus
     if (prev !== undefined && focus !== prev) {
@@ -705,8 +709,32 @@ export class Session {
     this.publish(this.state)
   }
 
+  // Shortcut and IPC requests must never replace a running task's approval UI.
+  async changeControlNumbers(action) {
+    if (this.task || this.approval) return { ok: false, reason: 'busy' }
+    const op = action === 'show' || action === 'hide' ? action : 'toggle'
+    const controller = new AbortController()
+    this.numberRequest?.abort()
+    this.numberRequest = controller
+    let result
+    try {
+      result = await this.host.controlNumbers(op, controller.signal)
+    } catch (error) {
+      result = { ok: false, message: error.message }
+    }
+    if (controller.signal.aborted) return { ok: false, reason: 'superseded' }
+    this.numberRequest = null
+    if (result.message && !this.task && !this.approval) {
+      this.update(result.ok ? 'done' : 'error', result.message)
+    }
+    return result
+  }
+
   interrupt(reason = 'cancelled') {
+    this.numberRequest?.abort()
+    this.numberRequest = null
     if (this.task) {
+      if (this.task.localControlAction) this.host.invalidateControlNumbers?.(reason)
       if (this.task.live) {
         const acted = !this.config.dryRun && this.task.history.some(isInput)
         settleLiveTask(
@@ -753,10 +781,12 @@ export class Session {
   forget() {
     this.stop('已重置记忆', 'cancelled')
     this.memory.length = 0
+    this.host.invalidateControlNumbers?.('reset')
     this.host.forget?.()
   }
 
   escape(now = performance.now()) {
+    this.host.invalidateControlNumbers?.('escape')
     if (now - this.escAt <= 1000 && now >= this.escAt) {
       this.escAt = -Infinity
       this.stop(undefined, 'escape')
@@ -877,7 +907,9 @@ export class Session {
         ? '后台只读检索 · ' + backgroundApproval.domain
         : messageReview
           ? '确认发送消息'
-          : describe(a)
+          : this.task?.localControlAction && a.note
+            ? describe(a) + ' · ' + a.note
+            : describe(a)
       this.update('review', title, {
         id,
         review: a.review || reviewReason || '',
@@ -1084,7 +1116,7 @@ export class Session {
   }
 
   remember(task, result) {
-    if (task.external || (task.local && this.config.mode !== 'local')) return
+    if (task.skipMemory || task.external || (task.local && this.config.mode !== 'local')) return
     this.memory.push({
       goal: modelGoal(task.goal, task.revisions),
       actions: sharedHistory(task).slice(-5).map(describe),
@@ -1119,7 +1151,7 @@ export class Session {
           task.pending = []
           this.host.discardPlan?.(task)
           if (error.reason === 'focus') {
-            const acted = task.history.some(isInput)
+            const acted = !cfg.dryRun && task.history.some(isInput)
             settleLiveTask(
               task,
               acted
@@ -1315,7 +1347,11 @@ export class Session {
         if (!task.local) signature = batchSignature(task, cfg)
         if (
           cfg.guide &&
-          task.pending.some((a) => !visibleOnly.has(a.name === 'locate' ? a.gesture : a.name))
+          task.pending.some((item) => {
+            if (item.name === 'controlNumbers' || item.name === 'controlNumber') return false
+            if (item.name === 'locate' && cfg.localAx) return false
+            return !visibleOnly.has(item.name === 'locate' ? item.gesture : item.name)
+          })
         ) {
           throw Error('仅标注模式下不能操作界面，请改用“圈出”或“指出”')
         }
@@ -1323,8 +1359,83 @@ export class Session {
       const signal = task.turn?.signal ?? parent
       signal.throwIfAborted()
       let a = scrubAxAction(task.pending[0], task)
-      if (a.name === 'locate') {
-        if (!cfg.desktop || !cfg.localOcr) throw Error('请在设置中启用本地文字定位')
+      if (a.name === 'controlNumbers') {
+        task.skipMemory = true
+        if (!cfg.desktop || typeof this.host.controlNumbers !== 'function') {
+          throw Error('控件编号仅在桌面模式下可用，请先切换到桌面屏幕。')
+        }
+        const res = await untilAbort(this.host.controlNumbers(a.action, signal), signal)
+        signal.throwIfAborted()
+        if (!res?.ok) throw Error(res?.message || '无法使用控件编号')
+        task.pending.shift()
+        if (task.pending.length === 1 && task.pending[0].name === 'done' && res.message) {
+          task.pending[0] = { name: 'done', text: res.message }
+        }
+        continue
+      }
+      const previewControlTarget = (resolved, gesture) => {
+        const item = resolved.item
+        const label =
+          (cfg.dryRun ? '预演：' : '仅标注：') +
+          describe({ name: gesture }) +
+          (item?.number ? ' #' + item.number : '') +
+          (item?.name ? ' ' + item.name : '')
+        const markAction = {
+          name: 'mark',
+          shape: 'box',
+          x: resolved.action.x,
+          y: resolved.action.y,
+          width: item?.width ?? 68,
+          height: item?.height ?? 36,
+          color: 'blue',
+          label,
+          preview: true,
+        }
+        if (typeof this.host.previewAnnotation === 'function') {
+          this.host.previewAnnotation(markAction)
+        } else {
+          this.host.preview?.(markAction)
+        }
+        task.history.push(resolved.action)
+        task.pending.shift()
+        const prefix = cfg.dryRun ? '预演完成（未执行真实输入）：' : '仅标注模式（未执行真实输入）：已高亮目标 '
+        const targetText =
+          (item?.number ? '#' + item.number + ' ' : '') + (item?.name || describe(resolved.action))
+        const msg = prefix + targetText.trim()
+        if (task.pending.length === 1 && task.pending[0].name === 'done') {
+          task.pending[0] = { name: 'done', text: msg, controlPreview: true }
+        }
+      }
+      const byName = a.name === 'locate' && cfg.desktop && cfg.localAx && this.host.resolveControlName
+      if (a.name === 'controlNumber' || byName) {
+        task.skipMemory = true
+        if (!cfg.desktop || (!byName && !this.host.resolveControlNumber)) {
+          throw Error('控件编号仅在桌面模式下可用，请先切换到桌面屏幕。')
+        }
+        this.update('thinking', byName ? a.label : '#' + a.number)
+        signal.throwIfAborted()
+        const request = byName ? this.host.resolveControlName(a, signal) : this.host.resolveControlNumber(a, signal)
+        const resolved = await untilAbort(request, signal)
+        signal.throwIfAborted()
+        if (resolved.status === 'disambiguate') {
+          this.update('done', resolved.message, { disambiguate: true, candidates: resolved.items })
+          this.controller = this.task = null
+          return
+        }
+        // Marks borrow coordinates only. The controller keeps its binding for the next command.
+        if (a.gesture !== 'mark') {
+          if (cfg.guide || cfg.dryRun) {
+            previewControlTarget(resolved, a.gesture)
+            continue
+          }
+          task.axContext = resolved.axContext
+          task.localVerify = resolved.verify
+          task.localNearProtected = Boolean(resolved.nearProtected)
+          task.localControlAction = true
+        }
+        a = resolved.action
+      } else if (a.name === 'locate') {
+        if (!cfg.desktop || !cfg.localOcr) throw Error('请在设置中启用本地文字定位或本地控件读取')
         this.update('thinking', a.label)
         signal.throwIfAborted()
         a = action(await this.host.locate(a, signal))
@@ -1387,7 +1498,7 @@ export class Session {
         }
         if (cfg.dryRun) {
           const previewed = task.history.filter((step) => !visibleOnly.has(step.name)).map(describe)
-          const message = previewed.length
+          const message = previewed.length && !a.controlPreview
             ? '预演完成（未执行真实输入）：' + previewed.join(' → ')
             : cleanDone
           this.update('done', message, { dryRun: true, executed: false, previewed })
@@ -1560,6 +1671,7 @@ export class Session {
         observedLabel: a[observedLabel],
         ocrTarget: a[ocrTarget],
         protectedHit,
+        nearProtected: Boolean(task.localNearProtected),
         verifiedTarget: task.verifiedTarget,
         sameApprovedFocus,
         groupReview,
@@ -1678,6 +1790,11 @@ export class Session {
           const current = await untilAbort(this.host.revalidatePlan(a, task, signal), signal)
           signal.throwIfAborted()
           if (!current) throw new StalePlan('revalidation')
+        } else if (axClick && task.local && typeof task.localVerify === 'function') {
+          assertFocus()
+          this.host.clearPreview?.()
+          await untilAbort(task.localVerify(a, signal), signal)
+          signal.throwIfAborted()
         } else if (recheckTarget) {
           if (axClick && (task.evidence == null || typeof this.host.recheck !== 'function')) {
             throw Error('缺少目标复检证据，已取消点击')
@@ -1771,7 +1888,25 @@ export class Session {
         }
       }
       if (a.name === 'wait') await delay(a.ms, signal)
-      else {
+      else if (cfg.dryRun && typeof this.host.perform !== 'function' && !visibleOnly.has(a.name)) {
+        if (a.x != null && a.y != null) {
+          this.host.previewAnnotation?.({
+            name: 'mark',
+            shape: 'box',
+            x: a.x,
+            y: a.y,
+            width: 68,
+            height: 36,
+            color: 'blue',
+            label: '预演：' + describe(a),
+            preview: true,
+          })
+        }
+        if (axClick) {
+          task.axContext?.consume(a[axTarget].id)
+          task.axContext = null
+        }
+      } else {
         try {
           await this.host.perform(
             a,
@@ -1794,9 +1929,18 @@ export class Session {
             task.axContext?.consume(a[axTarget].id)
             task.axContext = null
           }
+          if (task.localControlAction) {
+            this.host.onControlNumberActionComplete?.()
+            task.localVerify = null
+            task.localNearProtected = false
+            task.localControlAction = false
+          }
         }
       }
       signal.throwIfAborted()
+      if (a.name === 'scroll' && !cfg.dryRun) {
+        this.host.invalidateControlNumbers?.('scroll')
+      }
       if (!task.local && task.inputInFlight) {
         // Only a dispatched input advances the comparison baseline.
         task.priorEvidence = task.evidence

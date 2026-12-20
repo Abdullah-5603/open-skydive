@@ -254,8 +254,8 @@ export function localAxDisclosure(caps, { area } = {}) {
   const wayland = Boolean(caps?.axTree?.wayland || caps?.linuxSession?.wayland)
   const parts = [
     en
-      ? `Reads visible control names, roles, states and geometry locally inside ${area} via ${backend} without requiring any vision model. Turning this on never enables model sharing and never sends control text, focus, or screenshots to any remote model. Password fields are excluded; turning this off stops the AX worker and clears cached snapshots.`
-      : `通过 ${backend} 仅在本机读取${area}内可见控件的名称、角色、状态与几何位置，无需配置视觉模型。开启本地读取绝不会自动开启向模型共享，也不会将控件文本、焦点信息或截图发往远端模型。密码框始终排除；关闭后立即停止 AX Worker 并清空缓存快照。`,
+      ? `Reads visible control names, roles, states and geometry locally inside ${area} via ${backend} without requiring any vision model. Supports offline control numbers (1–48) and by-name actions. Turning this on never enables model sharing and never sends control text, focus, or screenshots to any remote model. Password fields are excluded; turning this off stops the AX worker and clears cached snapshots.`
+      : `通过 ${backend} 仅在本机读取${area}内可见控件的名称、角色、状态与几何位置，无需配置视觉模型。支持离线控件编号（1–48）和按名称操作。开启本地读取绝不会自动开启向模型共享，也不会将控件文本、焦点信息或截图发往远端模型。密码框始终排除；关闭后立即停止 AX Worker 并清空缓存快照。`,
   ]
   if (wayland) {
     parts.push(

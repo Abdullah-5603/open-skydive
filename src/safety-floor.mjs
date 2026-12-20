@@ -314,6 +314,13 @@ export function assessSafetyFloor(a, ctx = {}) {
   }
   if (a.review) return { blocked: true, reason: 'explicit-review', message: a.review }
   if (ctx.protectedHit) return { blocked: true, reason: 'protected-rect', message: FLOOR_MESSAGES['protected-rect'] }
+  if (ctx.nearProtected) {
+    return {
+      blocked: true,
+      reason: 'sensitive-field',
+      message: '目标紧邻密码或敏感控件，需要你明确确认。',
+    }
+  }
   if (a.name === 'type' && hasMultilineText(a.text)) {
     return { blocked: true, reason: 'multiline-type', message: FLOOR_MESSAGES['multiline-type'] }
   }

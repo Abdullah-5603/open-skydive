@@ -599,7 +599,7 @@ function clearAxDockReservation() {
 // Reserve enough height in the floating dock for review controls before the
 // first AX capture so review/checking/running never resize or shift the panel.
 function reserveAxDock() {
-  if (!cfg.desktop || !cfg.axTree || settingsOpen) {
+  if (!cfg.desktop || !(cfg.axTree || cfg.localAx) || settingsOpen) {
     clearAxDockReservation()
     return
   }
@@ -684,7 +684,7 @@ function configure(settings) {
   closeSettings()
   render({ phase: 'idle' })
   refreshLive()
-  if (cfg.desktop && cfg.axTree) reserveAxDock()
+  if (cfg.desktop && (cfg.axTree || cfg.localAx)) reserveAxDock()
   launch?.onTrialConfigured?.(cfg)
   const inTrial = Boolean(launch?.isTrialActive?.())
   if (!inTrial && (cfg.desktop || leaving)) launch?.show(leaving && desktopFromLaunch && cfg.mode === 'local', 'desktop')
@@ -997,7 +997,7 @@ function closeSettings(restoreFocus = false) {
   $('providerKeyDetect').replaceChildren()
   $('connectionError').hidden = true
   $('settings').hidden = true
-  if (cfg.desktop && cfg.axTree) reserveAxDock()
+  if (cfg.desktop && (cfg.axTree || cfg.localAx)) reserveAxDock()
   if (restoreFocus && settingsReturnFocus && !settingsReturnFocus.hidden && document.contains(settingsReturnFocus)) {
     settingsReturnFocus.focus({ preventScroll: true })
   }
@@ -1959,6 +1959,7 @@ function refreshTray() {
   const conflictParts = []
   if (conflicts?.toggle) conflictParts.push(t('切换快捷键冲突'))
   if (conflicts?.voice) conflictParts.push(t('语音快捷键冲突'))
+  if (conflicts?.controlNumbers) conflictParts.push(t('控件编号快捷键冲突'))
   if (conflicts?.globalPtt) conflictParts.push(t('全局按住说话快捷键冲突'))
   if (conflicts?.emergencyStop) conflictParts.push(t('紧急停止快捷键冲突'))
   if (conflictParts.length) {

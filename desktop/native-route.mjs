@@ -75,9 +75,9 @@ export function executionSettings(options, config, textVerifier = false, fastDec
   if (desktop && displayId != null && region?.displayId != null && String(displayId) !== String(region.displayId)) {
     throw Error('所选工作区不属于当前显示器，请重新框选')
   }
-  const axPlatform = !dryRun && supportsAxTree(runtime)
+  const axPlatform = supportsAxTree(runtime)
   const localAx = axPlatform && desktop && options.localAx === true
-  const axEligible = axPlatform && desktop && native && !dual && AX_VISION_SLOTS.has(modelSlot)
+  const axEligible = axPlatform && desktop && native && !dual && !dryRun && AX_VISION_SLOTS.has(modelSlot)
   const axTree = axEligible && options.axTree === true
   const canSmart = desktop && vision && !options.guide && !dryRun
   const canTurbo = canSmart && !dual

@@ -41,6 +41,7 @@ import {
   createLocalAxAccess,
   observeDesktopFrame,
 } from './ax.mjs'
+import { createControlNumberController } from './control-numbers.mjs'
 import { VisualStream } from './visual-stream.mjs'
 import { watchPlanning } from './planning-watch.mjs'
 import { VoiceFlow, awaitingReplacement, literalClicks } from './voice-flow.mjs'
@@ -141,7 +142,7 @@ let win,
   geometry,
   shortcut = '',
   voiceShortcut = '',
-  shortcutConflicts = { toggle: false, voice: false, globalPtt: false, emergencyStop: false }
+  shortcutConflicts = { toggle: false, voice: false, controlNumbers: false, globalPtt: false, emergencyStop: false }
 const primaryInstance = claimSingleInstance(app, () =>
   trayController ? trayController.handleSecondInstance() : revealWindow(win),
 )
@@ -339,6 +340,15 @@ const localAx = createLocalAxAccess({
   getDisplays: axDisplaysMeta,
   getCollector: getAxCollector,
   sessionType: axSessionType,
+})
+
+const controlNumbers = createControlNumberController({
+  localAx,
+  getConfig: () => session.config,
+  getFocusToken: () => focusToken(),
+  getArea: () => control?.area ?? null,
+  getPanels: () => (win && !win.isDestroyed() ? [win.getBounds()] : []),
+  overlay: (a) => mark(a),
 })
 
 // Only a digest crosses the observation boundary. Never cache a previous frame as new evidence.
@@ -806,7 +816,7 @@ const host = {
     mark({ name: 'clearPreview' })
   },
   hitTest(request, signal) {
-    if (!control || !session.config.axTree || !supportsAxTree() || !axCollector) {
+    if (!control || !canUseAxCollector(session.config) || !axCollector) {
       return Promise.resolve({ ok: false, reason: 'ax_unavailable' })
     }
     const st = axSessionType()
@@ -821,6 +831,23 @@ const host = {
       },
       signal,
     )
+  },
+  controlNumbers(op, signal) {
+    if (op === 'hide') return Promise.resolve(controlNumbers.hide('command'))
+    if (op === 'toggle') return controlNumbers.toggle(signal)
+    return controlNumbers.show(signal)
+  },
+  resolveControlNumber(cmd, signal) {
+    return controlNumbers.resolveNumber(cmd.number, cmd.gesture, signal)
+  },
+  resolveControlName(cmd, signal) {
+    return controlNumbers.resolveByName(cmd.label, cmd.gesture, signal)
+  },
+  invalidateControlNumbers(reason) {
+    controlNumbers.invalidate(reason)
+  },
+  onControlNumberActionComplete() {
+    controlNumbers.onActionComplete()
   },
   async recheck(before, a, signal, compact) {
     mark({ name: 'clearPreview' })
@@ -1265,7 +1292,10 @@ function mark(a) {
     overlay.webContents.send('mark', a)
   } else {
     if (a.name === 'clear') pendingOverlayMarks = [a]
-    else if (a.name === 'clearPreview') pendingOverlayMarks = pendingOverlayMarks.filter((item) => !item.preview && item.name !== 'pointer')
+    else if (a.name === 'clearPreview')
+      pendingOverlayMarks = pendingOverlayMarks.filter((item) => !item.preview && item.name !== 'pointer')
+    else if (a.name === 'clearControlNumbers')
+      pendingOverlayMarks = pendingOverlayMarks.filter((item) => item.name !== 'controlNumbers')
     else pendingOverlayMarks.push(a)
   }
 }
@@ -1815,6 +1845,7 @@ function dispose({ keepSpeech = false } = {}) {
   if (!keepSpeech) speech.close()
   session.forget()
   closeCodexRuntime()
+  controlNumbers.invalidate('scope_changed')
   closeAxCollector()
   control?.close()
   control = null
@@ -1879,6 +1910,7 @@ async function chooseRegion(options) {
   checkDesktopStart()
   stopMic()
   session.takeOver()
+  controlNumbers.invalidate('area_changed')
   const request = typeof options === 'string' ? { language: options } : (options ?? {})
   const display = resolveDisplay(screen, request.displayId ?? null)
   const picker = (selecting = new BrowserWindow({
@@ -2052,6 +2084,7 @@ async function configure(options, notify = true) {
       }
       control = new Control(electron, win, {
         dryRun: settings.dryRun,
+        localAx: settings.localAx && axSessionType() !== 'wayland',
         displayId: targetDisplay.id,
         region,
         timing,
@@ -2060,7 +2093,9 @@ async function configure(options, notify = true) {
         focus: (id) => {
           localAx.observeFocus(id)
           session.observeFocus(id)
+          controlNumbers.observeFocus(id)
         },
+        scroll: () => controlNumbers.notifyScroll(),
         escape: () => {
           if (!selecting) {
             stopLive('escape')
@@ -2104,6 +2139,7 @@ async function configure(options, notify = true) {
       effectiveSettings = { ...effectiveSettings, backgroundBrowserAllowLoopback: true }
     }
     session.config = effectiveSettings
+    controlNumbers.notifyLocalAxChanged(effectiveSettings.localAx === true)
     if (effectiveSettings.localAx || effectiveSettings.axTree) getAxCollector()?.warmup()
     else closeAxCollector()
   } catch (e) {
@@ -2329,7 +2365,7 @@ function capabilities() {
       ? globalPttController.capability()
       : detectGlobalPttCapability({ platform: process.platform, env: process.env }),
     shortcuts: shortcutManager ? shortcutManager.status() : null,
-    controlNumbers: false,
+    controlNumbers: axSupported,
     platform: process.platform,
     linuxSession:
       process.platform === 'linux'
@@ -2354,6 +2390,11 @@ function capabilities() {
       wayland: process.platform === 'linux' ? isWaylandSession(process.env) : false,
     },
   }
+}
+
+function toggleControlNumbers() {
+  if (!win || win.isDestroyed() || selecting || recordingShortcuts || trayController.captureBlocked()) return
+  void session.changeControlNumbers('toggle')
 }
 
 function setShortcutRecording(active) {
@@ -2426,7 +2467,7 @@ function register() {
     if (!valid(e)) return
     try {
       if (trayController?.captureBlocked() && (
-        ['configure', 'submit', 'trialRunScroll', 'selectRegion', 'liveStart', 'liveScreenShare', 'resume'].includes(op) ||
+        ['configure', 'submit', 'controlNumbers', 'trialRunScroll', 'selectRegion', 'liveStart', 'liveScreenShare', 'resume'].includes(op) ||
         (op === 'voiceTest' && !data?.stop) ||
         (op === 'testMic' && data) || (op === 'mic' && data && data.action !== 'cancel')
       )) throw Error('应用已暂停，请先唤出窗口')
@@ -2679,6 +2720,8 @@ function register() {
             session.submit(data)
           }
           break
+        case 'controlNumbers':
+          return session.changeControlNumbers(data?.action)
         case 'openVerifiedSource':
           if (
             typeof data === 'string' &&
@@ -2707,10 +2750,12 @@ function register() {
           return await runTrialScroll(session, activeControl, data, capture)
         }
         case 'erase':
+          controlNumbers.invalidate('cleared')
           mark({ name: 'clear' })
           break
         case 'stop':
           pendingPortal?.abort()
+          controlNumbers.invalidate('stopped')
           stopLive('stop')
           stopMic('stop')
           session.stop()
@@ -2758,7 +2803,7 @@ function register() {
             hotkey: shortcut,
             voiceHotkey: voiceShortcut,
             shortcutConflicts,
-            controlNumbers: false,
+            controlNumbers: supportsAxTree(),
           }
         case 'setShortcuts': {
           if (!shortcutManager) return { ok: false, error: '快捷键管理未就绪' }
@@ -2854,6 +2899,7 @@ function register() {
 function cancelExternalMcpTask() {
   if (session.task?.external && !session.task.navigation && !session.task.backgroundBrowser) {
     session.stop()
+    controlNumbers.invalidate('stopped')
     mark({ name: 'clearPreview' })
     mark({ name: 'clear' })
   }
@@ -2928,6 +2974,7 @@ else app.whenReady().then(async () => {
     },
   })
   function triggerEmergencyStop(reason = 'emergency-stop') {
+    controlNumbers.invalidate('stopped')
     pendingPortal?.abort()
     void globalPttController?.cancel(reason)
     stopLive(reason)
@@ -2987,6 +3034,7 @@ else app.whenReady().then(async () => {
     voiceShortcut = st.registered.voiceToggle
     shortcutConflicts = {
       toggle: registered.conflicts.toggle,
+      controlNumbers: st.conflicts.controlNumbers,
       voice: st.conflicts.voiceToggle,
       globalPtt: st.conflicts.globalPtt,
       emergencyStop: st.conflicts.emergencyStop,
@@ -3007,8 +3055,9 @@ else app.whenReady().then(async () => {
     env: process.env,
     directory: app.getPath('userData'),
     reservedExternal: () => (shortcut ? [shortcut] : []),
-    controlNumbersEnabled: () => false,
+    controlNumbersEnabled: () => supportsAxTree(),
     handlers: {
+      controlNumbers: toggleControlNumbers,
       globalPtt: () => {
         if (recordingShortcuts) return
         void globalPttController.trigger()

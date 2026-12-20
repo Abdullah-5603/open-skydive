@@ -164,7 +164,7 @@ function projectAxCandidate(c) {
   return Object.freeze(projected)
 }
 
-export function createAxContext(observation) {
+export function createAxContext(observation, { maxPromptChars = AX_MAX_PROMPT_CHARS } = {}) {
   if (
     !observation ||
     typeof observation !== 'object' ||
@@ -225,7 +225,7 @@ export function createAxContext(observation) {
     }
     const projected = projectAxCandidate(c)
     const itemLen = JSON.stringify(projected).length + (promptList.length ? 1 : 0)
-    if (promptChars + itemLen > AX_MAX_PROMPT_CHARS) break
+    if (promptChars + itemLen > maxPromptChars) break
     promptChars += itemLen
     promptList.push(projected)
     if (projected.name) labels.add(projected.name)
@@ -335,7 +335,11 @@ export function resolveAxBinding(a, expectedCtx) {
 }
 
 export function isAxClick(a) {
-  return Boolean(a?.name === 'click' && a[axTarget] && axRefs.has(a[axTarget]))
+  return Boolean(
+    (a?.name === 'click' || a?.name === 'doubleClick' || a?.name === 'rightClick') &&
+      a[axTarget] &&
+      axRefs.has(a[axTarget]),
+  )
 }
 
 export function sameAction(a, b) {
