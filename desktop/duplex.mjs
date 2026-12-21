@@ -112,6 +112,12 @@ export class AudioCoordinator {
   }
 }
 
+function continueSpeech(prefix, text) {
+  if (!prefix || text.startsWith(prefix)) return text
+  const gap = /不对$/.test(prefix) || (/[a-z]$/i.test(prefix) && /^[a-z]/i.test(text)) ? ' ' : ''
+  return prefix + gap + text
+}
+
 // Exactly one utterance may submit a task. A draft can prepare but never submit.
 // Keep its identity after commit so a late withdrawal can stop that same task.
 export class SpeechTurns {
@@ -130,6 +136,8 @@ export class SpeechTurns {
     holdInput,
     onBargeIn,
     isEcho,
+    followUpOwner,
+    expireSpeech,
   }) {
     Object.assign(this, {
       preview,
@@ -146,6 +154,8 @@ export class SpeechTurns {
       holdInput,
       onBargeIn,
       isEcho,
+      followUpOwner,
+      expireSpeech,
     })
   }
 
@@ -154,6 +164,7 @@ export class SpeechTurns {
   // During a growing utterance its semantic gate already owns the input.
   onset(active = () => true, { streaming = true, onsetId, echo } = {}) {
     this.discardSegment = false
+    if (this.followUp) this.waitForDecode(this.followUp)
     this.onBargeIn?.('onset')
     if (this.acoustic && !this.acoustic.active()) this.reset(true)
     if (this.acoustic) {
@@ -210,6 +221,7 @@ export class SpeechTurns {
   // An echo is not a new command. Release an onset-only hold, discard a
   // provisional draft and leave the last committed command alone.
   discardPending() {
+    this.clearFollowUp()
     const guard = this.takeGuard()
     const turn = this.current
     // A new onset replaces the session hold and clears the prior deadline.
@@ -328,6 +340,44 @@ export class SpeechTurns {
       }
     }
     const raw = text
+    // Keep questions and paused turns out of speculative capture, voice
+    // planning and remote routing. Only a complete utterance can resume.
+    const owner = this.followUpOwner?.(text, final && expectsLabel(text))
+    const pending = this.followUp
+    if (pending && (pending.owner !== owner || pending.runId !== owner?.runId)) {
+      // Never reinterpret a late suffix for a different task.
+      if (final) {
+        this.clearFollowUp()
+        this.transcript('', true)
+      }
+      return
+    }
+    if (owner) {
+      // Retire the old approval before resetting a partial's input hold.
+      const runId = owner.runId
+      if (!pending) {
+        this.takeover()
+        this.reset(true)
+      }
+      if (owner.runId !== runId || this.followUpOwner(text) !== owner) return
+      text = continueSpeech(pending?.prefix, text)
+      this.transcript(final ? '' : text, final)
+      if (!final) {
+        this.followUp ??= { owner, runId }
+        return this.waitForDecode(this.followUp)
+      }
+      this.clearFollowUp()
+      if (owner.runId !== runId || this.followUpOwner(text) !== owner) return
+      if (awaitingReplacement(text) || expectsLabel(text)) {
+        const turn = this.followUp = { owner, runId, prefix: text.replace(/[。.!！]$/, '') }
+        turn.gap = setTimeout(() => this.clearFollowUp(), 1200)
+        turn.gap.unref?.()
+        return
+      }
+      const edit = amendSpeech(text)
+      if (edit.pending) return this.onDiscard?.('cancelled', text)
+      return this.submitFinal(edit.revised ? edit.text : text, localControl(text))
+    }
     const turn = this.current && !this.current.committed ? this.current : this.begin()
     clearTimeout(turn.wait)
     // A clear stop on the next ASR segment overrides a dangling "click" or "then".
@@ -454,6 +504,8 @@ export class SpeechTurns {
       // speaking again, even before there is a Session task to hold.
       if (final && this.acoustic && !job.signal.aborted) await this.acoustic.promise
       if (job.signal.aborted || turn !== this.current) return
+      // The task could have paused while the classifier was in flight.
+      if (this.followUpOwner?.(text)) return this.reset(true)
       if (final) {
         if (turn.acousticOwner?.() === false) return
         if (result === 'start') return this.commit(turn, text)
@@ -475,6 +527,7 @@ export class SpeechTurns {
       }
     } catch {
       if (!job.signal.aborted && turn === this.current) {
+        if (this.followUpOwner?.(text)) return this.reset(true)
         if (!final) {
           turn.partialDecisions = (turn.partialDecisions ?? 0) + 1
           return
@@ -512,7 +565,14 @@ export class SpeechTurns {
     this.timing('speechEndpoint', turn.start)
     turn.flow?.finish(text)
     if (turn.flow?.started || turn.flow?.closed) return
-    this.submit(turn.flow?.finalText ?? revised)
+    this.submitFinal(turn.flow?.finalText ?? revised)
+  }
+
+  // begin() may have paused the task since local() checked its owner.
+  // A clipped correction cannot become the next executable instruction.
+  submitFinal(text, control) {
+    if (!control && unfinished(text) && this.followUpOwner?.(text)) return this.submit(text, 'unknown')
+    this.submit(text, control)
   }
 
   cancel(turn) {
@@ -521,7 +581,29 @@ export class SpeechTurns {
     if (turn.committed || turn.flow?.started) this.stop()
   }
 
+  // A new onset replaces the inter-segment gap with one bounded decode
+  // window, even when the paused task has no input hold. Noise and partial
+  // updates cannot renew it. Retire the decoder before accepting new PCM.
+  waitForDecode(turn) {
+    if (turn.deadline) return
+    clearTimeout(turn.gap)
+    turn.deadline = setTimeout(() => {
+      if (this.followUp !== turn) return
+      this.clearFollowUp()
+      this.discardSegment = true
+      this.expireSpeech?.()
+    }, 20000)
+    turn.deadline.unref?.()
+  }
+
+  clearFollowUp() {
+    clearTimeout(this.followUp?.gap)
+    clearTimeout(this.followUp?.deadline)
+    this.followUp = null
+  }
+
   reset(preserveFinalFlow = false) {
+    this.clearFollowUp()
     this.discardSegment = false
     const guard = this.takeGuard()
     if (guard?.release) {
