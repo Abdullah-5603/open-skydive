@@ -36,6 +36,10 @@ on:
         description: 'Bundle verified offline Mandarin/English speech pack (~134 MB)'
         type: boolean
         default: false
+      sign_windows:
+        description: 'Sign Windows installer via SignPath (test-signing)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -116,9 +120,13 @@ jobs:
   windows-build:
     name: Build Windows installer
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
     env:
       BUNDLE_VOICE: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.with_voice) }}
+      SIGN_POLICY: ${{ startsWith(github.ref, 'refs/tags/v') && 'release-signing' || (github.event_name == 'workflow_dispatch' && inputs.sign_windows && 'test-signing') || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -144,6 +152,34 @@ jobs:
           fi
           npm run package:installer -- win32-x64 "$RUNNER_TEMP/$archive" "${voice_args[@]}"
           (cd out && sha256sum -c -- *.sha256)
+      - name: Upload unsigned Windows installer
+        id: upload-unsigned
+        if: env.SIGN_POLICY != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-installer-unsigned
+          path: out/*.exe
+          if-no-files-found: error
+          compression-level: 0
+      - name: Sign Windows installer with SignPath
+        if: env.SIGN_POLICY != ''
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: 773a8cdb-c0fa-4b89-913d-64cae992a383
+          project-slug: open-skydive
+          signing-policy-slug: ${{ env.SIGN_POLICY }}
+          artifact-configuration-slug: windows_installer_zip
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: out-signed
+      - name: Replace installer with signed binary and refresh SHA256
+        if: env.SIGN_POLICY != ''
+        run: |
+          installer="$(basename out/Open-Skydive-*-windows-x64.exe)"
+          mv "out-signed/${installer}" "out/${installer}"
+          (cd out && sha256sum "${installer}" > "${installer}.sha256" && sha256sum -c "${installer}.sha256")
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-installer
@@ -160,6 +196,7 @@ jobs:
     timeout-minutes: 15
     env:
       BUNDLE_VOICE: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.with_voice) }}
+      SIGN_POLICY: ${{ startsWith(github.ref, 'refs/tags/v') && 'release-signing' || (github.event_name == 'workflow_dispatch' && inputs.sign_windows && 'test-signing') || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -179,6 +216,14 @@ jobs:
           $installer = Get-Item out/installers/Open-Skydive-*-windows-x64.exe
           $hash = (Get-Content ($installer.FullName + '.sha256') -Raw).Split(' ')[0]
           if ((Get-FileHash $installer.FullName -Algorithm SHA256).Hash -ne $hash) { throw 'Checksum mismatch' }
+          if ($env:SIGN_POLICY) {
+            $sig = Get-AuthenticodeSignature $installer.FullName
+            Write-Host "Authenticode signature: $($sig.Status) ($($sig.SignerCertificate.Subject))"
+            if ($env:SIGN_POLICY -eq 'release-signing' -and $sig.Status -ne 'Valid') {
+              throw "Invalid release signature: $($sig.Status)"
+            }
+            if (-not $sig.SignerCertificate) { throw 'Missing Authenticode signature' }
+          }
           $result = Start-Process $installer.FullName -ArgumentList '/S' -Wait -PassThru
           if ($result.ExitCode -ne 0) { throw "Installer exit code $($result.ExitCode)" }
           $app = Join-Path $env:LOCALAPPDATA 'Programs/Open Skydive'
