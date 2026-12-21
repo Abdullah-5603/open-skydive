@@ -1,6 +1,6 @@
 import { installStudio } from './studio.mjs'
-import { DEFAULT_OPENAI_MODEL, OPENAI_MODELS } from '../src/openai-models.mjs'
-import { inspectApiKey, providerHost, requiresProviderConfirmation } from '../src/key-detect.mjs'
+import { codexEffortFor, DEFAULT_OPENAI_MODEL, OPENAI_MODELS } from '../src/openai-models.mjs'
+import { inspectApiKey, isLoopbackUrl, providerHost, requiresProviderConfirmation } from '../src/key-detect.mjs'
 import { downloadPoster } from './poster-file.mjs'
 import { en, lang, pick, t, localize, connectionMessage, probeMessage } from './language.mjs'
 import { visibleOnly } from '../src/actions.mjs'
@@ -2822,6 +2822,8 @@ if (native) {
   let codexPrepareFailed = false
   let settingsCodexReady = false
   let settingsCodexConfirmed = false
+  let settingsCodexModels = []
+  let preferredEffort = 'low'
   const settingsProviderNames = {
     openai: 'OpenAI',
     deepseek: 'DeepSeek',
@@ -3005,6 +3007,11 @@ if (native) {
     const codex = provider === 'codex'
     const custom = provider === 'proxy'
     const customChat = custom && $('apiProtocol').value === 'chat'
+    if (custom) {
+      const keyless = customChat && isLoopbackUrl($('baseUrl').value)
+      $('apiKey').required = !keyless
+      $('apiKey').placeholder = keyless ? pick('Optional', '可选', 'Opcional') : t('输入新密钥')
+    }
     const localChat = localProvider(provider)
     $('secondLabel').hidden =
       $('secondModel').hidden =
@@ -3031,6 +3038,19 @@ if (native) {
     el.textContent = formatCodexProgress(progress)
     el.hidden = !el.textContent
   }
+  function updateCodexEffort() {
+    const id = $('modelId').value.trim()
+    const model = settingsCodexModels.find((m) => id ? m.id === id : m.isDefault)
+    const levels = model?.efforts?.length ? model.efforts : [preferredEffort]
+    const select = $('codexEffort')
+    select.replaceChildren(...levels.map((level) => new Option(level, level)))
+    select.value = codexEffortFor(model, preferredEffort)
+  }
+  $('modelId').oninput = () => {
+    if ($('provider').value === 'codex') updateCodexEffort()
+  }
+  $('codexEffort').onchange = () => { preferredEffort = $('codexEffort').value }
+
   async function refreshCodexStatus({ preserveConfirmed = false } = {}) {
     if ($('provider').value !== 'codex') return
     const version = ++codexStatusVersion
@@ -3072,6 +3092,9 @@ if (native) {
         settingsCodexReady = true
         const plan = info.planType ? ` (${info.planType})` : ''
         const def = info.defaultModel ? pick(`, default: ${info.defaultModel}`, `，默认模型：${info.defaultModel}`, `, modelo predeterminado: ${info.defaultModel}`) : ''
+        settingsCodexModels = info.models.filter((model) => model.supportsImage)
+        $('codexModels').replaceChildren(...settingsCodexModels.map((m) => new Option(m.displayName || m.id, m.id)))
+        updateCodexEffort()
         if (!$('modelId').value && info.defaultModel) $('modelId').placeholder = info.defaultModel
         if (!settingsCodexConfirmed) {
           statusText.dataset.error = 'no'
@@ -3302,7 +3325,21 @@ if (native) {
     $('apiProtocol').value = 'responses'
     $('openaiModelLabel').hidden = $('openaiModel').hidden = $('openaiModel').disabled = !openai
     $('openaiModel').value = DEFAULT_OPENAI_MODEL
-    $('modelId').value = fixedModel || defaultModels[provider] || ''
+    $('codexModels').replaceChildren()
+    if (codex) $('modelId').setAttribute('list', 'codexModels')
+    else $('modelId').removeAttribute('list')
+    $('codexEffortLabel').hidden = $('codexEffort').hidden = $('codexEffort').disabled = !codex
+    $('codexEffortLabel').textContent = pick('Codex reasoning', 'Codex 推理强度', 'Razonamiento de Codex')
+    settingsCodexModels = []
+    preferredEffort = caps.connection.codexEffort || 'low'
+    $('modelId').value = codex ? caps?.connection?.codexModel || '' : fixedModel || defaultModels[provider] || ''
+    if (codex) updateCodexEffort()
+    $('customModelHint').hidden = !custom
+    $('customModelHint').textContent = pick(
+      'Use your own vision model: enter your server URL and exact model ID. Local Chat Completions servers can leave the API key blank.',
+      '使用自有视觉模型：请输入服务地址和准确的模型 ID。本机 Chat Completions 服务可留空 API 密钥。',
+      'Usa tu propio modelo de visión: introduce la URL y el ID exacto del modelo. Los servidores locales de Chat Completions pueden prescindir de la clave API.',
+    )
     $('modelId').readOnly = !!fixedModel
     $('modelId').required = !codex
     $('modelId').placeholder = codex ? t('可选（留空使用 Codex 默认视觉模型）') : ''
@@ -3356,6 +3393,7 @@ if (native) {
     renderSettingsKeyDetect()
   }
   $('baseUrl').oninput = () => {
+    updateProtocol()
     $('apiKey').value = ''
     confirmedSettingsKeyProvider = null
     renderSettingsKeyDetect()
@@ -3384,6 +3422,7 @@ if (native) {
       token: $('apiKey').value,
       model: $('modelId').disabled ? $('openaiModel').value : $('modelId').value,
       alternate: $('secondModel').value,
+      ...($('provider').value === 'codex' && { effort: $('codexEffort').value }),
     }
   }
   function lockConnection(disabled) {
