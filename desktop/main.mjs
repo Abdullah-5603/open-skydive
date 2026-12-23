@@ -6,6 +6,7 @@ import { checkReplan, confirmListSelection, createActionAssessor, createLabelObs
 import { buildDeciders, configureExecution, developmentDecisions } from './decision-provider.mjs'
 import { DuplexPreview } from './duplex-preview.mjs'
 import { AudioCoordinator, speechEvidence, SpeechTurns } from './duplex.mjs'
+import { applyPausedChoice, formatLiveState } from '../src/live-paused.mjs'
 import { LiveSession, liveOptions, LIVE_INPUT_SAMPLE_RATE, submitLiveProposal } from './live/index.mjs'
 import {
   OpenAiRealtimeSession,
@@ -1822,6 +1823,7 @@ function stopLive(reason = 'closed') {
     screenSharing: false,
     speaking: false,
     micActive: false,
+    paused: null,
   })
 }
 
@@ -1859,7 +1861,7 @@ async function startLive(options = {}) {
       },
       {
         onState(status) {
-          if (openaiRealtime === live) send('liveState', { provider: 'openai', ...status })
+          if (openaiRealtime === live) send('liveState', formatLiveState('openai', status))
         },
         onAudioChunk(chunk) {
           if (openaiRealtime !== live) return
@@ -1911,7 +1913,7 @@ async function startLive(options = {}) {
       if (openaiRealtime !== live) return null
       liveMic = true
       live.setMicActive(true)
-      return { sampleRate: LIVE_INPUT_SAMPLE_RATE, provider: 'openai', ...live.status() }
+      return { sampleRate: LIVE_INPUT_SAMPLE_RATE, ...formatLiveState('openai', live.status()) }
     } catch (e) {
       if (openaiRealtime === live) stopLive('connect_failed')
       throw e
@@ -1934,7 +1936,7 @@ async function startLive(options = {}) {
     settings,
     {
       onState(status) {
-        if (sharedLive === live) send('liveState', { provider, ...status })
+        if (sharedLive === live) send('liveState', formatLiveState(provider, status))
       },
       onAudioChunk(chunk) {
         if (sharedLive !== live) return
@@ -1982,7 +1984,7 @@ async function startLive(options = {}) {
     if (sharedLive !== live) return null
     liveMic = needsMic
     live.setMicActive(needsMic)
-    return { sampleRate: needsMic ? LIVE_INPUT_SAMPLE_RATE : null, provider, ...live.status() }
+    return { sampleRate: needsMic ? LIVE_INPUT_SAMPLE_RATE : null, ...formatLiveState(provider, live.status()) }
   } catch (e) {
     if (sharedLive === live) stopLive('connect_failed')
     throw e
@@ -1995,7 +1997,8 @@ function setLiveScreenShare(options = {}) {
   if (!enabled) {
     stopLiveFrameLoop()
     live?.setScreenSharing(false, 'user_stopped')
-    return live?.status() ?? { provider: null, state: 'disconnected', ready: false, screenSharing: false }
+    const st = live?.status()
+    return st ? formatLiveState(st.provider || (live === openaiRealtime ? 'openai' : 'gemini'), st) : { provider: null, state: 'disconnected', ready: false, screenSharing: false, paused: null }
   }
   if (options?.consent !== true) throw Error('请先确认共享选区画面说明后再开启')
   if (!live?.ready) throw Error('请先开启实时语音连接')
@@ -2005,7 +2008,8 @@ function setLiveScreenShare(options = {}) {
   }
   live.setScreenSharing(true)
   startLiveFrameLoop()
-  return { provider: live === openaiRealtime ? 'openai' : 'gemini', ...live.status() }
+  const st = live.status()
+  return formatLiveState(st.provider || (live === openaiRealtime ? 'openai' : 'gemini'), st)
 }
 
 function stopMic(reason = 'mic-stop') {
@@ -2735,7 +2739,7 @@ function register() {
     if (!valid(e)) return
     try {
       if (trayController?.captureBlocked() && (
-        ['configure', 'submit', 'controlNumbers', 'trialRunScroll', 'selectRegion', 'liveStart', 'liveSubmit', 'liveScreenShare', 'resume', 'workflowRun', 'workflowDisambiguate'].includes(op) ||
+        ['configure', 'submit', 'controlNumbers', 'trialRunScroll', 'selectRegion', 'liveStart', 'liveSubmit', 'liveScreenShare', 'liveContinue', 'resume', 'workflowRun', 'workflowDisambiguate'].includes(op) ||
         (op === 'voiceTest' && !data?.stop) ||
         (op === 'testMic' && data) || (op === 'mic' && data && data.action !== 'cancel')
       )) throw Error('应用已暂停，请先唤出窗口')
@@ -3190,13 +3194,26 @@ function register() {
           return await startLive(data)
         case 'liveStop':
           stopLive('user_stopped')
-          return { provider: null, state: 'disconnected', ready: false, screenSharing: false }
+          return { provider: null, state: 'disconnected', ready: false, screenSharing: false, paused: null }
         case 'liveScreenShare':
           return setLiveScreenShare(data)
         case 'liveInterrupt': {
           const live = activeLive()
           live?.interrupt('user_interrupt', data && typeof data === 'object' ? { playedMs: data.playedMs } : undefined)
-          return live?.status() ?? { provider: null, state: 'disconnected', ready: false, screenSharing: false }
+          const st = live?.status()
+          return st
+            ? formatLiveState(st.provider || (live === openaiRealtime ? 'openai' : 'gemini'), st)
+            : { provider: null, state: 'disconnected', ready: false, screenSharing: false, paused: null }
+        }
+        case 'liveContinue':
+        case 'liveDismissPaused': {
+          const live = activeLive()
+          await applyPausedChoice(live, op, data)
+          if (activeLive() !== live) throw Error('实时语音连接已变化')
+          const status = live.status()
+          const next = formatLiveState(status.provider || (live === openaiRealtime ? 'openai' : 'gemini'), status)
+          send('liveState', next)
+          return next
         }
         case 'livePlaybackEnded':
           activeLive()?.notifyPlaybackEnded(data)
