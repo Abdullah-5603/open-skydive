@@ -201,7 +201,7 @@ function repeatedClickFeedback(task, a, config) {
   return hint + ' Otherwise choose a different control or use keyboard navigation.'
 }
 
-function goalCorrection(text) {
+export function goalCorrection(text) {
   const marked =
     /^(?:改口\s*[:：,，。…]*\s*|revise\s*[:：]\s*|revise the current task\b\s*[:：,]?\s*)([\s\S]*)$/i.exec(text)
   if (marked) return marked[1].trim()
@@ -233,7 +233,7 @@ function canReviseTask(task) {
   return task && !task.local && !task.external && !task.workflow && !task.backgroundBrowser && !task.live
 }
 
-const newTask = /^(?:new task|新任务)\s*[:：]\s*(.+)$/i
+export const newTask = /^(?:new task|新任务)\s*[:：]\s*(.+)$/i
 
 function followUpKind(text) {
   // "Actually, what have you done?" is still a question. A bare
@@ -2403,7 +2403,10 @@ export class Session {
         crossCheck,
       }
       const decision = evaluateApproval(a, cfg, approvalContext)
-      const review = decision.requiresReview
+      // A matching goal cannot prove that the new coordinates point at
+      // the corrected control. Review the actual input even in Turbo.
+      const continuing = task.live?.continuation && isInput(a)
+      const review = continuing || decision.requiresReview
       const strictWatch = Boolean(decision.safetyFloor || resolvedRisk === 'unknown')
       if (task.turn) task.turn.strictWatch = strictWatch
       const startApproval = decision.allowGrouped
@@ -2436,6 +2439,7 @@ export class Session {
         const approval = this.ask(a, signal, {
           grouped: startApproval,
           required:
+            continuing ||
             Boolean(decision.safetyFloor) ||
             !decision.allowCountdown ||
             groupReview ||
@@ -2585,7 +2589,7 @@ export class Session {
         : null
       task.inputProgress = inputProgress
       let progressOpen = true
-      const reportInputProgress = inputProgress
+      let reportInputProgress = inputProgress
         ? (update) => {
             if (!progressOpen || this.task !== task || task.inputProgress !== inputProgress) return
             if (Number.isInteger(update.dispatched) &&
@@ -2598,7 +2602,17 @@ export class Session {
               inputProgress.complete = true
           }
         : undefined
-      if (task.live && task.inputInFlight) task.live.inputStarted = true
+      // Desktop clicks can be interrupted while aiming. Other hosts may
+      // dispatch immediately, so keep their conservative in-flight status.
+      if (task.live && cfg.desktop && this.host.reportsMouseDown && clicks.has(task.inputInFlight)) {
+        task.inputInFlight = null
+        task.live.inputStarted = false
+        reportInputProgress = ({ mouseDown }) => {
+          if (!mouseDown || !progressOpen || this.task !== task) return
+          task.inputInFlight = a.name
+          task.live.inputStarted = true
+        }
+      } else if (task.live && task.inputInFlight) task.live.inputStarted = true
       task.pending.shift()
       let dispatchEpoch = task.voiceEpoch
       // The endpoint of the SAME utterance can land during pointer travel.
@@ -2816,7 +2830,7 @@ export class Session {
       }
       if (task.live) {
         task.live.inputStarted = false
-        task.live.executedActions = task.history.slice()
+        task.live.executedActions = cfg.dryRun ? [] : task.history.slice()
       }
       // An explicit wait or panel move already settled the screen for the next observation.
       if (
